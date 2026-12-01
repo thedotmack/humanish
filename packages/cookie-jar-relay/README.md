@@ -125,7 +125,7 @@ RP ID forever: moving domains later means pairing the phone again.
 - iOS: push only works in the home-screen app, and that app has storage
   separate from Safari. The manifest has no `start_url`, so the icon opens the
   page it was added from (`/pair/<jar>/<code>`) and pairing finishes inside the
-  app. Check this on the real phone (plan Phase 8).
+  app. Check this on a real iPhone.
 - `sw.js` shows a notification for every push (iOS requires it); tapping opens
   `/a/<jar>/<decision>`. Push TTL = seconds until the decision expires; urgency
   high. A 404/410 from the push service deletes the subscription; the app

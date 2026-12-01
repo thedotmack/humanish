@@ -10,6 +10,14 @@ The MVP plan lives in [`plans/2026-05-17-humanish-server.md`](plans/2026-05-17-h
 
 ---
 
+## Cookie Jar (local, phone-approved)
+
+[`packages/cookie-jar`](packages/cookie-jar) is a second, separate tool in this repo. It lets an agent on your Mac (Claude Code or any MCP client) use a site you are logged in to, without ever getting the cookie. The agent asks for a time-boxed pass, you approve with Face ID on your phone, and the agent works in a browser the jar controls. Risky clicks wait for another Face ID. The phone talks to the Mac through a small Cloudflare relay, [`packages/cookie-jar-relay`](packages/cookie-jar-relay), which never sees cookies and cannot approve anything by itself.
+
+Setup, tools and limits: [`packages/cookie-jar/README.md`](packages/cookie-jar/README.md).
+
+---
+
 ## Security model
 
 The whole point of humanish is to keep a secret (a logged-in cookie jar) out of the LLM context while still letting the LLM trigger an action that needs it. Five mechanisms work together.
