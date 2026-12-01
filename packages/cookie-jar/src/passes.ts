@@ -7,8 +7,16 @@
 // passkey; the relay forwards the answer; ApprovalVerifier checks it here.
 // Holds work the same way, per click. Revokes are built and signed on the
 // phone. Nothing the relay says is trusted without that signature check.
+//
+// No session yet (spec §3c, plan Phase 6): request_site_pass opens a Chrome
+// window on the Mac for the person to log in, returns needs_login with a
+// decision id, saves the login as a fork once the recipe's check passes (or
+// the person closes the window / presses Done), then asks the phone for the
+// pass under the same decision id. hand_browser_to_human (spec §6) lends the
+// pass's session to such a window for a captcha or 2FA step; meanwhile the
+// pass's browser tools return human_has_control (spec §8).
 
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { Locator, Page } from "playwright";
 import type {
   DecisionRequest,
@@ -32,18 +40,31 @@ import {
   type PhoneRelyingParty,
 } from "./approvals.js";
 import type { AuditLog } from "./audit.js";
+import { createForkWorkFolder, removeForkWorkFolder, sealForkProfile, unsealForkProfile } from "./fork-profile.js";
 import type { JarConfig } from "./jar-config.js";
-import { isLoginPageUrl, loadRecipeForSite, type SiteRecipe } from "./recipes.js";
+import { PersonStatusPage, type PersonAnswer, type PersonTaskView } from "./person-page.js";
+import { isLoginPageUrl, type SiteRecipe } from "./recipes.js";
 import { RelayUnreachable } from "./relay-client.js";
-import { JarRefusal, urlWithoutQuery, type JarBrowserRunner, type NetworkRequestRecord, type SiteSessionBrowser } from "./runner.js";
+import {
+  contextIsSignedIn,
+  JarRefusal,
+  openForkSession,
+  urlWithoutQuery,
+  type JarBrowserRunner,
+  type NetworkRequestRecord,
+  type PersonWindow,
+  type SiteSessionBrowser,
+} from "./runner.js";
 import {
   findSiteSessionEntry,
   listSiteSessions,
   loadSiteSession,
   saveRotatedSiteCookies,
+  saveSiteSession,
   type SiteSessionIndexEntry,
   type SiteSessionRecord,
   type SiteSessionStoreLocation,
+  type StoredCookie,
 } from "./site-sessions.js";
 
 /** Errors the agent can act on (spec §6 "Errors the agent can act on"). */
@@ -57,6 +78,7 @@ export type JarErrorCode =
   | "held_denied"
   | "blocked_always"
   | "site_signed_out"
+  | "human_has_control"
   | "phone_unreachable"
   | "runner_offline";
 
@@ -71,8 +93,9 @@ export class JarToolError extends Error {
 }
 
 // Spec §15: approval requests and holds both expire after 10 minutes (one
-// approval clock for the human; Grok Bot's ask TTL).
-const DECISION_LIFETIME_MS = 10 * 60_000;
+// approval clock for the human; Grok Bot's ask TTL). A login window and a
+// hand-off use the same clock: the person is asked once, then it ends.
+export const DECISION_LIFETIME_MS = 10 * 60_000;
 const ONE_HOUR_MS = 60 * 60_000;
 // Spec §5: "One task — when the agent calls end_pass, or after 1h".
 export const ONE_TASK_PASS_LIFETIME_MS = ONE_HOUR_MS;
@@ -159,6 +182,8 @@ interface OpenedPassBrowser {
   pages: Page[];
   currentPageIndex: number;
   siteSignedOut: boolean;
+  /** Forks only: the unpacked profile folder, sealed and deleted when the pass ends. */
+  forkFolder: string | null;
 }
 
 interface LivePass {
@@ -172,18 +197,41 @@ interface LivePass {
   status: PassStatus;
   opened: OpenedPassBrowser | null;
   expiryTimer: NodeJS.Timeout;
+  /** Set while the person has the session in a hand-off window. */
+  humanControlDecisionId: string | null;
 }
 
 type DecisionOutcome =
   | { type: "pass_granted"; pass: LivePass }
   | { type: "hold_approved"; snapshot: string }
   | { type: "hold_action_failed"; message: string }
+  | { type: "handed_back"; snapshot: string }
   | { type: "denied"; reason: string }
   | { type: "expired" };
 
+interface PassRequest {
+  purpose: string;
+  access: PassAccess;
+  duration: PassDuration;
+}
+
+/** A Chrome window the person is using (login or hand-off). */
+interface PersonTask {
+  window: PersonWindow;
+  folder: string;
+  view: PersonTaskView;
+  recipe: SiteRecipe | null;
+  /** Logins only: the pass to ask the phone for once the login is saved. */
+  loginPassRequest: PassRequest | null;
+  /** True while Done is being handled, so a second signal is ignored. */
+  finishing: boolean;
+}
+
 interface PendingDecision {
   decisionId: string;
-  kind: "site_pass" | "hold";
+  /** A login becomes a site_pass decision once the login is saved. */
+  kind: "site_pass" | "hold" | "login" | "handoff";
+  site: string | null;
   variants: readonly TermsVariant[];
   expiresAtMs: number;
   approvalLink: string;
@@ -192,9 +240,11 @@ interface PendingDecision {
   settled: Promise<void>;
   markSettled: () => void;
   expiryTimer: NodeJS.Timeout;
+  /** Holds and hand-offs: the pass they belong to. */
+  relatedPassId: string | null;
   /** Holds only: what to do once approved. */
-  holdPassId: string | null;
   performHeldAction: (() => Promise<string>) | null;
+  personTask: PersonTask | null;
 }
 
 export interface RelaySender {
@@ -206,8 +256,13 @@ export interface PassManagerOptions {
   /** null = no phone paired yet. */
   pairing: { config: JarConfig; relyingParty: PhoneRelyingParty; relay: RelaySender } | null;
   sessionStore: SiteSessionStoreLocation;
+  /** Where fork profiles are unpacked while in use (fork-profile.ts). */
+  openForksDirectory: string;
   audit: AuditLog;
   launchRunner: () => Promise<JarBrowserRunner>;
+  /** Opens a Chrome window for the person (headed in the jar; tests pass a headless one). */
+  openPersonWindow: (options: { profileFolder: string; startUrl: string; cookies: StoredCookie[] }) => Promise<PersonWindow>;
+  loadRecipe: (site: string) => Promise<SiteRecipe | null>;
   describeRequestingAgent: () => Promise<RequestingAgent>;
   oneTaskLifetimeMs: number;
   log: (line: string) => void;
@@ -236,6 +291,7 @@ export class PassManager {
   private readonly verifier: ApprovalVerifier | null;
   private runner: Promise<JarBrowserRunner> | null = null;
   private requestingAgent: Promise<RequestingAgent> | null = null;
+  private personStatusPage: Promise<PersonStatusPage> | null = null;
 
   constructor(private readonly options: PassManagerOptions) {
     this.verifier = options.pairing === null ? null : new ApprovalVerifier(options.pairing.relyingParty);
@@ -257,12 +313,6 @@ export class PassManager {
   }): Promise<PassGrant | PendingApproval> {
     const site = request.site.toLowerCase();
     const sessionEntry = await findSiteSessionEntry(this.options.sessionStore.sessionsDirectory, site);
-    if (sessionEntry === undefined) {
-      throw new JarToolError(
-        "needs_login",
-        `${site} is not in the jar. Ask the person to add it on the Mac: cookie-jar add ${site} --chrome-profile "<profile>"`,
-      );
-    }
     const coveringPass = [...this.passes.values()].find(
       (pass) =>
         this.isLive(pass) && pass.site === site && (pass.access === request.access || pass.access === "act"),
@@ -280,10 +330,20 @@ export class PassManager {
       });
       return this.describeGrant(coveringPass);
     }
+    // Spec §3c and §9: no session, or the saved one is signed out → log in
+    // fresh in the jar (a fork).
+    if (sessionEntry === undefined || sessionEntry.status === "signed_out") {
+      return this.startLogin(site, request);
+    }
 
+    const decision = await this.buildSitePassDecision(site, request, randomId());
+    const pending = await this.publishDecision(decision, "site_pass", null, null);
+    return this.describePendingApproval(pending);
+  }
+
+  private async buildSitePassDecision(site: string, request: PassRequest, decisionId: string): Promise<DecisionRequest> {
     const pairing = this.requirePairing();
     const requestedBy = await this.describeRequestingAgentOnce();
-    const decisionId = randomId();
     const expiresAt = new Date(Date.now() + DECISION_LIFETIME_MS).toISOString();
     const termsFor = (duration: PassDuration): SitePassTerms => ({
       kind: "site_pass",
@@ -303,17 +363,6 @@ export class PassManager {
     if (request.duration === "4h" || request.duration === "day") {
       variants.push(await buildTermsVariant(pairing.relyingParty, "shorter_1h", "Approve 1 hour only", termsFor("1h")));
     }
-    const decision: DecisionRequest = {
-      decision_id: decisionId,
-      expires_at: expiresAt,
-      notification: {
-        title: shortenForDisplay(`${requestedBy.client_name} wants to ${request.access} ${site}`),
-        body: shortenForDisplay(`“${request.purpose}” · ${DURATION_LABELS[request.duration]}`),
-      },
-      terms_variants: variants,
-      hold_screenshot_png_base64: null,
-    };
-    const pending = await this.publishDecision(decision, "site_pass", null, null);
     await this.options.audit.record({
       event: "pass_requested",
       decision_id: decisionId,
@@ -324,13 +373,267 @@ export class PassManager {
       requested_by: `${requestedBy.client_name} (${requestedBy.command} in ${requestedBy.working_directory})`,
     });
     return {
-      status: "waiting_for_approval",
       decision_id: decisionId,
-      approval_link: pending.approvalLink,
       expires_at: expiresAt,
+      notification: {
+        title: shortenForDisplay(`${requestedBy.client_name} wants to ${request.access} ${site}`),
+        body: shortenForDisplay(`“${request.purpose}” · ${DURATION_LABELS[request.duration]}`),
+      },
+      terms_variants: variants,
+      hold_screenshot_png_base64: null,
+    };
+  }
+
+  private describePendingApproval(pending: PendingDecision): PendingApproval {
+    return {
+      status: "waiting_for_approval",
+      decision_id: pending.decisionId,
+      approval_link: pending.approvalLink,
+      expires_at: new Date(pending.expiresAtMs).toISOString(),
       message:
         "The person's phone was asked. Keep working on other parts of the task; call wait_for_human_decision only when you have nothing else to do. If no notification arrives, the person can open the approval link on the phone.",
     };
+  }
+
+  // ---- the person's window: login (spec §3c) and hand-off (spec §6) ---------------
+
+  private getPersonStatusPage(): Promise<PersonStatusPage> {
+    this.personStatusPage ??= PersonStatusPage.start({
+      describe: (decisionId) => this.decisions.get(decisionId)?.personTask?.view ?? null,
+      answer: (decisionId, answer) => {
+        const pending = this.decisions.get(decisionId);
+        if (pending !== undefined) void this.finishPersonTask(pending, answer);
+      },
+    }).catch((error: unknown) => {
+      this.personStatusPage = null;
+      throw error;
+    });
+    return this.personStatusPage;
+  }
+
+  /** Open a window for the person and track it as a decision. */
+  private async openPersonTask(fields: {
+    kind: "login" | "handoff";
+    site: string;
+    startUrl: string;
+    cookies: StoredCookie[];
+    view: Omit<PersonTaskView, "finished">;
+    recipe: SiteRecipe | null;
+    loginPassRequest: PassRequest | null;
+    relatedPassId: string | null;
+  }): Promise<PendingDecision> {
+    const statusPage = await this.getPersonStatusPage();
+    const folder = await createForkWorkFolder(this.options.openForksDirectory);
+    let window: PersonWindow;
+    try {
+      window = await this.options.openPersonWindow({ profileFolder: folder, startUrl: fields.startUrl, cookies: fields.cookies });
+    } catch (error) {
+      await removeForkWorkFolder(folder);
+      throw new JarToolError("runner_offline", `The Cookie Jar window could not open: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const decisionId = randomId();
+    const pending = this.trackDecision({
+      decisionId,
+      kind: fields.kind,
+      site: fields.site,
+      variants: [],
+      expiresAtMs: Date.now() + DECISION_LIFETIME_MS,
+      approvalLink: statusPage.urlFor(decisionId),
+      relatedPassId: fields.relatedPassId,
+      performHeldAction: null,
+      personTask: {
+        window,
+        folder,
+        view: { ...fields.view, finished: false },
+        recipe: fields.recipe,
+        loginPassRequest: fields.loginPassRequest,
+        finishing: false,
+      },
+    });
+    void window.closed.then(() => this.finishPersonTask(pending, "done"));
+    return pending;
+  }
+
+  private async startLogin(site: string, request: PassRequest): Promise<never> {
+    this.requirePairing(); // the pass still needs the phone: fail before the person logs in
+    const loginInProgress = [...this.decisions.values()].find(
+      (pending) => pending.kind === "login" && pending.site === site && pending.outcome === null,
+    );
+    if (loginInProgress !== undefined) throw this.needsLoginError(loginInProgress);
+    const recipe = await this.options.loadRecipe(site);
+    const pending = await this.openPersonTask({
+      kind: "login",
+      site,
+      startUrl: recipe?.login_url ?? `https://${site}/`,
+      cookies: [],
+      view: {
+        site,
+        title: `Log in to ${site}`,
+        instructions:
+          recipe === null
+            ? `Log in to ${site} in the Cookie Jar window on your Mac. When you are signed in, close that window (or press Done).`
+            : `Log in to ${site} in the Cookie Jar window on your Mac. It closes by itself once you are signed in.`,
+      },
+      recipe,
+      loginPassRequest: request,
+      relatedPassId: null,
+    });
+    if (recipe !== null) {
+      // The jar notices the sign-in itself (spec §3c): after each page load,
+      // check the recipe's signed-in URL with the window's cookies.
+      let checkRunning = false;
+      pending.personTask!.window.onPageLoaded(() => {
+        if (checkRunning || pending.personTask === null || pending.personTask.finishing) return;
+        checkRunning = true;
+        void contextIsSignedIn(pending.personTask.window.context, recipe)
+          .then((signedIn) => (signedIn ? this.finishPersonTask(pending, "done") : undefined))
+          .catch((error: unknown) => this.options.log(`signed-in check failed: ${String(error)}`))
+          .finally(() => (checkRunning = false));
+      });
+    }
+    await this.options.audit.record({ event: "login_started", decision_id: pending.decisionId, site });
+    throw this.needsLoginError(pending);
+  }
+
+  private needsLoginError(pending: PendingDecision): JarToolError {
+    const site = pending.site ?? "the site";
+    return new JarToolError(
+      "needs_login",
+      `${site} has no working login in the jar. A Cookie Jar window opened on the person's Mac for them to log in. ` +
+        `Tell the person: "Log in to ${site} in the Cookie Jar window on your Mac." (status page: ${pending.approvalLink}). ` +
+        "Then call wait_for_human_decision with this decision_id: once the login is saved, the person's phone asks for the pass as usual. Keep working on other parts of the task meanwhile.",
+      { decision_id: pending.decisionId, status_page: pending.approvalLink, expires_at: new Date(pending.expiresAtMs).toISOString() },
+    );
+  }
+
+  /** Lend the pass's session to a Chrome window on the Mac (spec §6
+   * hand_browser_to_human): for a captcha, 2FA or other manual step. */
+  async handBrowserToHuman(passId: string, reason: string): Promise<Record<string, unknown>> {
+    const { pass, opened, page } = this.requireOpenedPass(passId);
+    const pending = await this.openPersonTask({
+      kind: "handoff",
+      site: pass.site,
+      startUrl: page.url().startsWith("http") ? page.url() : `https://${pass.site}/`,
+      cookies: await opened.siteBrowser.collectSiteCookies(),
+      view: {
+        site: pass.site,
+        title: `${pass.site}: your turn`,
+        instructions: `The agent asks: “${shortenForDisplay(reason)}”. Do it in the Cookie Jar window on your Mac, then close that window (or press Done). Press Cancel to decline.`,
+      },
+      recipe: opened.recipe,
+      loginPassRequest: null,
+      relatedPassId: pass.passId,
+    });
+    pass.humanControlDecisionId = pending.decisionId;
+    await this.options.audit.record({ event: "handoff_started", pass_id: pass.passId, decision_id: pending.decisionId, reason: shortenForDisplay(reason) });
+    return {
+      status: "human_has_control",
+      decision_id: pending.decisionId,
+      status_page: pending.approvalLink,
+      expires_at: new Date(pending.expiresAtMs).toISOString(),
+      message:
+        `A Cookie Jar window opened on the person's Mac with this pass's session. Tell the person what to do there (status page: ${pending.approvalLink}). ` +
+        "Browser tools on this pass return human_has_control until they finish. Call wait_for_human_decision with this decision_id: handed_back (with a fresh snapshot) or dismissed.",
+    };
+  }
+
+  /** The person is done with the window (closed it, pressed Done, or the
+   * recipe check passed) or pressed Cancel. */
+  private async finishPersonTask(pending: PendingDecision, answer: PersonAnswer): Promise<void> {
+    const task = pending.personTask;
+    if (task === null || pending.outcome !== null || task.finishing) return;
+    task.finishing = true;
+    try {
+      if (answer === "cancel") {
+        return await this.settleDecision(pending, {
+          type: "denied",
+          reason: pending.kind === "login" ? "the person cancelled the login" : "the person declined",
+        });
+      }
+      if (pending.kind === "login") return await this.saveLogin(pending, task);
+      return await this.handBack(pending, task);
+    } catch (error) {
+      await this.settleDecision(pending, { type: "denied", reason: `the window could not be finished: ${error instanceof Error ? error.message : String(error)}` });
+    }
+  }
+
+  private async saveLogin(pending: PendingDecision, task: PersonTask): Promise<void> {
+    const site = pending.site!;
+    if (task.recipe !== null && !(task.window.isOpen && (await contextIsSignedIn(task.window.context, task.recipe)))) {
+      if (task.window.isOpen && task.window.currentUrl() !== null) {
+        // Done pressed too early: keep the window and say so on the status page.
+        task.view.instructions = `Still signed out of ${site}. Finish logging in in the Cookie Jar window; it closes by itself once you are signed in.`;
+        task.finishing = false;
+        return;
+      }
+      return this.settleDecision(pending, { type: "denied", reason: `the login window was closed before ${site} showed you as signed in` });
+    }
+    const cookies = await task.window.collectSiteCookies(site);
+    await task.window.close();
+    const existingEntry = await findSiteSessionEntry(this.options.sessionStore.sessionsDirectory, site);
+    const intlOptions = Intl.DateTimeFormat().resolvedOptions();
+    const record: SiteSessionRecord = {
+      id: existingEntry?.id ?? randomUUID(),
+      site,
+      kind: "fork",
+      cookies,
+      userAgent: task.window.userAgent,
+      locale: intlOptions.locale,
+      timezoneId: intlOptions.timeZone,
+      created_at: new Date().toISOString(),
+    };
+    let archiveBytes: number;
+    try {
+      archiveBytes = (await sealForkProfile(this.options.sessionStore, record, task.folder)).bytes;
+    } finally {
+      await removeForkWorkFolder(task.folder);
+    }
+    const status = task.recipe === null ? "unchecked" : "ready";
+    await saveSiteSession(this.options.sessionStore, record, status);
+    await this.options.audit.record({
+      event: "login_saved",
+      decision_id: pending.decisionId,
+      site,
+      kind: "fork",
+      status,
+      cookie_count: cookies.length,
+      profile_archive_bytes: archiveBytes,
+    });
+    task.view.finished = true;
+    // Spec §3c step 4: the same decision now asks the phone for the pass.
+    const decision = await this.buildSitePassDecision(site, task.loginPassRequest!, pending.decisionId);
+    await this.sendToPhone(decision);
+    const pairing = this.requirePairing();
+    clearTimeout(pending.expiryTimer);
+    pending.kind = "site_pass";
+    pending.personTask = null;
+    pending.variants = decision.terms_variants;
+    pending.expiresAtMs = Date.parse(decision.expires_at);
+    pending.approvalLink = new URL(relayPaths.decisionPage(pairing.config.jar_id, pending.decisionId), pairing.config.relay_url).toString();
+    pending.expiryTimer = setTimeout(() => void this.settleDecision(pending, { type: "expired" }), pending.expiresAtMs - Date.now());
+  }
+
+  private async handBack(pending: PendingDecision, task: PersonTask): Promise<void> {
+    const pass = pending.relatedPassId === null ? undefined : this.passes.get(pending.relatedPassId);
+    const cookies = await task.window.collectSiteCookies(pending.site!);
+    await task.window.close();
+    await removeForkWorkFolder(task.folder);
+    if (pass === undefined || !this.isLive(pass) || pass.opened === null) {
+      return this.settleDecision(pending, { type: "denied", reason: "the pass ended while the person had the window" });
+    }
+    pass.humanControlDecisionId = null;
+    const opened = pass.opened;
+    // No cookies means Chrome was quit, not just the window closed: keep the
+    // pass's own cookies rather than wiping them.
+    if (cookies.length > 0) await opened.siteBrowser.replaceSiteCookies(cookies);
+    const page = opened.pages[opened.currentPageIndex];
+    let snapshot = "(this pass has no open tab)";
+    if (page !== undefined) {
+      if (page.url().startsWith("http")) await page.reload();
+      await this.afterPageChange(pass, opened, page);
+      snapshot = await opened.siteBrowser.snapshot(page);
+    }
+    return this.settleDecision(pending, { type: "handed_back", snapshot });
   }
 
   private requirePairing(): NonNullable<PassManagerOptions["pairing"]> {
@@ -345,12 +648,7 @@ export class PassManager {
     return this.requestingAgent;
   }
 
-  private async publishDecision(
-    decision: DecisionRequest,
-    kind: PendingDecision["kind"],
-    holdPassId: string | null,
-    performHeldAction: PendingDecision["performHeldAction"],
-  ): Promise<PendingDecision> {
+  private async sendToPhone(decision: DecisionRequest): Promise<void> {
     const pairing = this.requirePairing();
     try {
       await pairing.relay.send({ type: "decision_create", decision });
@@ -360,24 +658,43 @@ export class PassManager {
       }
       throw error;
     }
-    let markSettled: () => void = () => undefined;
-    const settled = new Promise<void>((resolve) => (markSettled = resolve));
-    const expiresAtMs = Date.parse(decision.expires_at);
-    const pending: PendingDecision = {
+  }
+
+  private async publishDecision(
+    decision: DecisionRequest,
+    kind: "site_pass" | "hold",
+    relatedPassId: string | null,
+    performHeldAction: PendingDecision["performHeldAction"],
+  ): Promise<PendingDecision> {
+    await this.sendToPhone(decision);
+    const pairing = this.requirePairing();
+    return this.trackDecision({
       decisionId: decision.decision_id,
       kind,
+      site: null,
       variants: decision.terms_variants,
-      expiresAtMs,
+      expiresAtMs: Date.parse(decision.expires_at),
       approvalLink: new URL(relayPaths.decisionPage(pairing.config.jar_id, decision.decision_id), pairing.config.relay_url).toString(),
+      relatedPassId,
+      performHeldAction,
+      personTask: null,
+    });
+  }
+
+  private trackDecision(
+    fields: Omit<PendingDecision, "pushNote" | "outcome" | "settled" | "markSettled" | "expiryTimer">,
+  ): PendingDecision {
+    let markSettled: () => void = () => undefined;
+    const settled = new Promise<void>((resolve) => (markSettled = resolve));
+    const pending: PendingDecision = {
+      ...fields,
       pushNote: null,
       outcome: null,
       settled,
       markSettled,
-      expiryTimer: setTimeout(() => void this.settleDecision(pending, { type: "expired" }), expiresAtMs - Date.now()),
-      holdPassId,
-      performHeldAction,
+      expiryTimer: setTimeout(() => void this.settleDecision(pending, { type: "expired" }), fields.expiresAtMs - Date.now()),
     };
-    this.decisions.set(decision.decision_id, pending);
+    this.decisions.set(fields.decisionId, pending);
     return pending;
   }
 
@@ -385,12 +702,25 @@ export class PassManager {
     if (pending.outcome !== null) return;
     pending.outcome = outcome;
     clearTimeout(pending.expiryTimer);
+    const task = pending.personTask;
+    if (task !== null) {
+      // The person's window never outlives its decision, and its plaintext
+      // profile folder is deleted with it.
+      pending.personTask = null;
+      task.view.finished = true;
+      await task.window.close().catch((error: unknown) => this.options.log(`closing the Cookie Jar window failed: ${String(error)}`));
+      await removeForkWorkFolder(task.folder);
+    }
+    if (pending.kind === "handoff" && pending.relatedPassId !== null) {
+      const pass = this.passes.get(pending.relatedPassId);
+      if (pass?.humanControlDecisionId === pending.decisionId) pass.humanControlDecisionId = null;
+    }
     pending.markSettled();
     await this.options.audit.record({
       event: "decision_settled",
       decision_id: pending.decisionId,
       kind: pending.kind,
-      outcome: outcome.type === "denied" || outcome.type === "expired" ? outcome.type : "approved",
+      outcome: outcome.type === "denied" || outcome.type === "expired" || outcome.type === "handed_back" ? outcome.type : "approved",
       reason: outcome.type === "denied" ? outcome.reason : outcome.type === "hold_action_failed" ? outcome.message : null,
     });
   }
@@ -448,7 +778,7 @@ export class PassManager {
     if (variant.terms.kind === "site_pass") {
       return this.settleDecision(pending, { type: "pass_granted", pass: await this.startPass(variant.terms, pending.decisionId) });
     }
-    const holdPass = pending.holdPassId === null ? undefined : this.passes.get(pending.holdPassId);
+    const holdPass = pending.relatedPassId === null ? undefined : this.passes.get(pending.relatedPassId);
     if (holdPass === undefined || !this.isLive(holdPass) || pending.performHeldAction === null) {
       return this.settleDecision(pending, { type: "denied", reason: "the pass ended before the hold was approved" });
     }
@@ -504,23 +834,38 @@ export class PassManager {
     if (pending === undefined) {
       throw new JarToolError("out_of_scope", "No decision with this id in this Cookie Jar connection.");
     }
-    if (pending.outcome === null) {
-      let waitTimer: NodeJS.Timeout | undefined;
-      await Promise.race([
-        pending.settled,
-        new Promise<void>((resolve) => (waitTimer = setTimeout(resolve, waitSeconds * 1000))),
-      ]);
-      clearTimeout(waitTimer);
-    }
+    // Raced even when the outcome is already known: `settled` resolves only
+    // after settling finished (e.g. the person's window is closed and its
+    // folder deleted), so the agent never acts before that.
+    let waitTimer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      pending.settled,
+      new Promise<void>((resolve) => (waitTimer = setTimeout(resolve, waitSeconds * 1000))),
+    ]);
+    clearTimeout(waitTimer);
     const outcome = pending.outcome as DecisionOutcome | null;
     if (outcome === null) {
+      const waitingFor =
+        pending.kind === "login"
+          ? `The person is logging in to ${pending.site} in the Cookie Jar window on the Mac; the phone asks for the pass after that.`
+          : pending.kind === "handoff"
+            ? "The person has the Cookie Jar window on the Mac."
+            : "No answer yet.";
       return {
         status: "waiting",
         decision_id: decisionId,
         approval_link: pending.approvalLink,
         expires_at: new Date(pending.expiresAtMs).toISOString(),
         push_note: pending.pushNote,
-        message: "No answer yet. Call wait_for_human_decision again, or keep working on something else first.",
+        message: `${waitingFor} Call wait_for_human_decision again, or keep working on something else first.`,
+      };
+    }
+    if (pending.kind === "handoff") {
+      if (outcome.type === "handed_back") return { status: "handed_back", decision_id: decisionId, snapshot: outcome.snapshot };
+      return {
+        status: "dismissed",
+        decision_id: decisionId,
+        message: outcome.type === "denied" ? `Not done: ${outcome.reason}.` : "No answer before the hand-off expired.",
       };
     }
     const isHold = pending.kind === "hold";
@@ -529,6 +874,8 @@ export class PassManager {
         return { ...this.describeGrant(outcome.pass), decision_id: decisionId };
       case "hold_approved":
         return { status: "approved_and_done", decision_id: decisionId, snapshot: outcome.snapshot };
+      case "handed_back": // only for hand-offs, answered above
+        throw new Error("unreachable: handed_back outside a hand-off");
       case "hold_action_failed":
         return { status: "approved_but_action_failed", decision_id: decisionId, message: outcome.message };
       case "denied":
@@ -536,7 +883,11 @@ export class PassManager {
       case "expired":
         throw new JarToolError(
           isHold ? "held_denied" : "expired",
-          isHold ? "No answer before the hold expired; nothing was done." : "The approval request expired unanswered. Request a new pass if still needed.",
+          isHold
+            ? "No answer before the hold expired; nothing was done."
+            : pending.kind === "login"
+              ? "The login was not finished in time; the window was closed. Request the pass again to reopen it."
+              : "The approval request expired unanswered. Request a new pass if still needed.",
           { decision_id: decisionId },
         );
     }
@@ -557,6 +908,7 @@ export class PassManager {
       expiresAtMs,
       status: "active",
       opened: null,
+      humanControlDecisionId: null,
       expiryTimer: setTimeout(() => void this.finishPass(pass, "expired").catch((error: unknown) => this.options.log(`pass expiry failed: ${String(error)}`)), expiresAtMs - approvedAtMs),
     };
     this.passes.set(pass.passId, pass);
@@ -621,6 +973,11 @@ export class PassManager {
   private requireOpenedPass(passId: string): { pass: LivePass; opened: OpenedPassBrowser; page: Page } {
     const pass = this.requireLivePass(passId);
     if (pass.opened === null) throw new JarToolError("out_of_scope", "Call open_site_with_pass first.");
+    if (pass.humanControlDecisionId !== null) {
+      throw new JarToolError("human_has_control", "The person is using this pass's session in the Cookie Jar window. Call wait_for_human_decision with the hand-off decision_id.", {
+        decision_id: pass.humanControlDecisionId,
+      });
+    }
     const page = pass.opened.pages[pass.opened.currentPageIndex];
     if (page === undefined) throw new JarToolError("out_of_scope", "This pass has no open tab. Use browser_tabs with action new.");
     return { pass, opened: pass.opened, page };
@@ -633,7 +990,7 @@ export class PassManager {
     pass.status = reason === "end_pass" || reason === "server_shutdown" ? "ended" : reason;
     clearTimeout(pass.expiryTimer);
     for (const pending of this.decisions.values()) {
-      if (pending.holdPassId === pass.passId) {
+      if (pending.relatedPassId === pass.passId) {
         await this.settleDecision(pending, { type: "denied", reason: `the pass ended (${reason})` });
       }
     }
@@ -642,6 +999,15 @@ export class PassManager {
       const opened = pass.opened;
       pass.opened = null;
       const rotatedCookies = await opened.siteBrowser.closeAndCollectSiteCookies();
+      if (opened.forkFolder !== null) {
+        // Spec §9: the fork's profile folder is sealed again and the
+        // plaintext copy deleted as soon as no pass uses it.
+        try {
+          await sealForkProfile(this.options.sessionStore, opened.session, opened.forkFolder);
+        } finally {
+          await removeForkWorkFolder(opened.forkFolder);
+        }
+      }
       await saveRotatedSiteCookies(this.options.sessionStore, opened.session, rotatedCookies, opened.siteSignedOut ? "signed_out" : "ready");
       rotatedCookieCount = rotatedCookies.length;
     }
@@ -679,7 +1045,11 @@ export class PassManager {
     for (const pass of this.passes.values()) {
       await this.finishPass(pass, "server_shutdown").catch((error: unknown) => this.options.log(`saving ${pass.site} on shutdown failed: ${String(error)}`));
     }
-    for (const pending of this.decisions.values()) clearTimeout(pending.expiryTimer);
+    for (const pending of this.decisions.values()) {
+      if (pending.personTask !== null) await this.settleDecision(pending, { type: "denied", reason: "the Cookie Jar server stopped" });
+      clearTimeout(pending.expiryTimer);
+    }
+    if (this.personStatusPage !== null) await (await this.personStatusPage).close();
     if (this.runner !== null) await (await this.runner).close();
   }
 
@@ -713,7 +1083,7 @@ export class PassManager {
     }
     if (opened.recipe !== null && page.url().startsWith("http") && isLoginPageUrl(page.url(), opened.recipe)) {
       opened.siteSignedOut = true;
-      throw new JarToolError("site_signed_out", `${pass.site} sent the browser to its login page: the saved session is signed out. Ask the person to sign in again (cookie-jar add ${pass.site}).`);
+      throw new JarToolError("site_signed_out", `${pass.site} sent the browser to its login page: the saved session is signed out. End this pass; the next request_site_pass opens a login window for the person (or they run: cookie-jar add ${pass.site}).`);
     }
   }
 
@@ -730,11 +1100,23 @@ export class PassManager {
   async openSiteWithPass(passId: string, url: string | undefined): Promise<{ tab_id: number; url: string; snapshot: string }> {
     const pass = this.requireLivePass(passId);
     if (pass.opened === null) {
-      const runner = await this.getRunner();
       const session = await loadSiteSession(this.options.sessionStore, pass.site);
-      const recipe = await loadRecipeForSite(pass.site);
-      const siteBrowser = await runner.openSiteSession({ session, recipe, access: pass.access });
-      pass.opened = { siteBrowser, session, recipe, pages: [], currentPageIndex: 0, siteSignedOut: false };
+      const recipe = await this.options.loadRecipe(pass.site);
+      if (session.kind === "fork") {
+        const forkFolder = await unsealForkProfile(this.options.sessionStore, session, this.options.openForksDirectory);
+        let siteBrowser: SiteSessionBrowser;
+        try {
+          siteBrowser = await openForkSession({ session, profileFolder: forkFolder, recipe, access: pass.access });
+        } catch (error) {
+          await removeForkWorkFolder(forkFolder);
+          throw new JarToolError("runner_offline", `The jar browser could not start: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        pass.opened = { siteBrowser, session, recipe, pages: [], currentPageIndex: 0, siteSignedOut: false, forkFolder };
+      } else {
+        const runner = await this.getRunner();
+        const siteBrowser = await runner.openSiteSession({ session, recipe, access: pass.access });
+        pass.opened = { siteBrowser, session, recipe, pages: [], currentPageIndex: 0, siteSignedOut: false, forkFolder: null };
+      }
     }
     const opened = pass.opened;
     const page = await opened.siteBrowser.newPage();

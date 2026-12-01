@@ -52,12 +52,23 @@ export async function encryptSession(
   site: string,
   plaintext: string,
 ): Promise<Buffer> {
+  return encryptSessionBytes(jarKey, sessionId, site, new TextEncoder().encode(plaintext));
+}
+
+/** Same layout as {@link encryptSession}, for binary plaintext (a fork's
+ * tarred browser profile folder, spec §9). */
+export async function encryptSessionBytes(
+  jarKey: CryptoKey,
+  sessionId: string,
+  site: string,
+  plaintextBytes: Uint8Array,
+): Promise<Buffer> {
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(IV_LENGTH_BYTES));
   const ciphertext = new Uint8Array(
     await globalThis.crypto.subtle.encrypt(
       { name: "AES-GCM", iv, additionalData: additionalDataFor(sessionId, site) },
       jarKey,
-      new TextEncoder().encode(plaintext),
+      new Uint8Array(plaintextBytes),
     ),
   );
   const out = new Uint8Array(IV_LENGTH_BYTES + ciphertext.length);
@@ -77,6 +88,16 @@ export async function decryptSession(
   site: string,
   blob: Buffer,
 ): Promise<string> {
+  return new TextDecoder().decode(await decryptSessionBytes(jarKey, sessionId, site, blob));
+}
+
+/** Binary counterpart of {@link decryptSession}; same failure rules. */
+export async function decryptSessionBytes(
+  jarKey: CryptoKey,
+  sessionId: string,
+  site: string,
+  blob: Buffer,
+): Promise<Uint8Array> {
   if (blob.length < IV_LENGTH_BYTES + GCM_TAG_LENGTH_BYTES) {
     throw new Error("session blob too short to be valid AES-GCM ciphertext");
   }
@@ -84,10 +105,11 @@ export async function decryptSession(
   // BufferSource accepts them.
   const iv = new Uint8Array(blob.subarray(0, IV_LENGTH_BYTES));
   const ciphertext = new Uint8Array(blob.subarray(IV_LENGTH_BYTES));
-  const plaintext = await globalThis.crypto.subtle.decrypt(
-    { name: "AES-GCM", iv, additionalData: additionalDataFor(sessionId, site) },
-    jarKey,
-    ciphertext,
+  return new Uint8Array(
+    await globalThis.crypto.subtle.decrypt(
+      { name: "AES-GCM", iv, additionalData: additionalDataFor(sessionId, site) },
+      jarKey,
+      ciphertext,
+    ),
   );
-  return new TextDecoder().decode(plaintext);
 }

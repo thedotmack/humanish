@@ -19,11 +19,14 @@
 //   context.addCookies / context.cookies                      https://playwright.dev/docs/api/class-browsercontext#browser-context-add-cookies
 //   context.route(pattern, handler), route.abort(errorCode)   https://playwright.dev/docs/api/class-browsercontext#browser-context-route
 //   page.ariaSnapshot({ mode: 'ai' }), page.getByRef(ref)     https://playwright.dev/docs/api/class-page#page-aria-snapshot
+//   chromium.launchPersistentContext(dir, options)            https://playwright.dev/docs/api/class-browsertype#browser-type-launch-persistent-context
+//   context.request.get(url) → APIResponse.url()/status()     https://playwright.dev/docs/api/class-apirequestcontext#api-request-context-get
+//   context.clearCookies()                                    https://playwright.dev/docs/api/class-browsercontext#browser-context-clear-cookies
 // Playwright drives Chrome over a pipe by default (no TCP debugging port);
 // this file never passes --remote-debugging-* or --user-data-dir.
 
 import { chromium, type Browser, type BrowserContext, type Page, type Request, type Route } from "playwright";
-import type { SiteRecipe } from "./recipes.js";
+import { isLoginPageUrl, type SiteRecipe } from "./recipes.js";
 import type { SiteSessionRecord, StoredCookie } from "./site-sessions.js";
 
 export type PassAccess = "read" | "act";
@@ -227,6 +230,170 @@ export class JarBrowserRunner {
   }
 }
 
+/** A fork's session (spec §9): its own unpacked profile folder in its own
+ * headless Chrome, with the same guards as a clone. The record's cookies are
+ * added on top, HttpOnly (spec §7.4) as for a clone: Chrome does not write
+ * session cookies (no expiry) into the profile when it exits, and many sites
+ * keep the login in one, so the record (collected from the live browser just
+ * before the profile was sealed) is the source for cookies and the profile
+ * for everything else. Closing the returned context also closes that Chrome. */
+export async function openForkSession(options: {
+  session: SiteSessionRecord;
+  profileFolder: string;
+  recipe: SiteRecipe | null;
+  access: PassAccess;
+}): Promise<SiteSessionBrowser> {
+  const context = await chromium.launchPersistentContext(options.profileFolder, {
+    channel: "chrome",
+    headless: true,
+    chromiumSandbox: true,
+    serviceWorkers: "block",
+    userAgent: options.session.userAgent,
+    locale: options.session.locale,
+    timezoneId: options.session.timezoneId,
+  });
+  const pageReadableCookieNames = options.recipe?.cookies_readable_by_page_script ?? [];
+  await context.addCookies(options.session.cookies.map((cookie) => toInjectedCookie(cookie, pageReadableCookieNames)));
+  // A persistent context starts with one blank tab; the pass opens its own.
+  for (const startPage of context.pages()) await startPage.close();
+  const siteSessionBrowser = new SiteSessionBrowser(context, {
+    site: options.session.site,
+    recipe: options.recipe,
+    access: options.access,
+  });
+  await siteSessionBrowser.installGuards();
+  return siteSessionBrowser;
+}
+
+/** True when the recipe's check URL loads in this context without landing on
+ * the login page (the same test as `cookie-jar add`). The request uses the
+ * context's cookies (Playwright APIRequestContext) and follows redirects, so
+ * `response.url()` is where the site finally sent it. */
+export async function contextIsSignedIn(context: BrowserContext, recipe: SiteRecipe): Promise<boolean> {
+  const response = await context.request.get(recipe.check_url, { failOnStatusCode: false });
+  return response.ok() && !isLoginPageUrl(response.url(), recipe);
+}
+
+/**
+ * A Chrome window on the Mac that the person, not the agent, uses: to log in
+ * when a site has no session (spec §3c, §8 route 3) or for a captcha/2FA step
+ * mid-task (`hand_browser_to_human`). It runs the installed Chrome with its
+ * own profile folder and without the automation flag, the way NotebookLM's
+ * login does (spec §9): Google's sign-in page often refuses browsers flagged
+ * as automated. No site lock: it is the person's own window.
+ *
+ * `headless` exists for tests only (CI has no screen); the jar passes false.
+ */
+export class PersonWindow {
+  private openPageCount = 0;
+  private closedListeners: Array<() => void> = [];
+  private contextClosed = false;
+  readonly closed: Promise<void>;
+
+  private constructor(
+    readonly context: BrowserContext,
+    readonly userAgent: string,
+  ) {
+    this.closed = new Promise((resolve) => this.closedListeners.push(resolve));
+    const trackPage = (page: Page) => {
+      this.openPageCount += 1;
+      page.on("close", () => {
+        this.openPageCount -= 1;
+        // Closing the window closes its tabs; on macOS Chrome keeps running
+        // with no window, so "no tab left" is the person's "I'm done".
+        if (this.openPageCount === 0) this.markClosed();
+      });
+    };
+    context.pages().forEach(trackPage);
+    context.on("page", trackPage);
+    context.on("close", () => {
+      this.contextClosed = true;
+      this.markClosed();
+    });
+  }
+
+  static async open(options: {
+    profileFolder: string;
+    startUrl: string;
+    cookies: StoredCookie[];
+    headless: boolean;
+  }): Promise<PersonWindow> {
+    const context = await chromium.launchPersistentContext(options.profileFolder, {
+      channel: "chrome",
+      headless: options.headless,
+      chromiumSandbox: true,
+      // Spec §9: drop the automation flag for a person's login.
+      ignoreDefaultArgs: ["--enable-automation"],
+      args: ["--disable-blink-features=AutomationControlled"],
+      // A real window: the page follows the window size instead of a fixed 1280x720.
+      viewport: null,
+    });
+    try {
+      if (options.cookies.length > 0) await context.addCookies(options.cookies);
+      const page = context.pages()[0] ?? (await context.newPage());
+      // Read on about:blank (trusted side, before any site loads): the
+      // installed Chrome's real user agent, reused when a fork runs headless.
+      const userAgent = await page.evaluate(() => navigator.userAgent);
+      const personWindow = new PersonWindow(context, userAgent);
+      await page.goto(options.startUrl);
+      return personWindow;
+    } catch (error) {
+      await context.close();
+      throw error;
+    }
+  }
+
+  get isOpen(): boolean {
+    return !this.contextClosed;
+  }
+
+  private markClosed(): void {
+    for (const listener of this.closedListeners.splice(0)) listener();
+  }
+
+  /** Calls the listener after each top-level page load in the window. */
+  onPageLoaded(listener: () => void): void {
+    const watchPage = (page: Page) =>
+      page.on("framenavigated", (frame) => {
+        if (frame.parentFrame() === null) listener();
+      });
+    this.context.pages().forEach(watchPage);
+    this.context.on("page", watchPage);
+  }
+
+  /** The window's cookies for the site (empty once Chrome has quit). */
+  async collectSiteCookies(site: string): Promise<StoredCookie[]> {
+    if (!this.isOpen) return [];
+    return (await this.context.cookies())
+      .filter((cookie) => hostIsOnSite(cookie.domain.replace(/^\./, ""), site))
+      .map(toStoredCookie);
+  }
+
+  /** URL of the window's last open tab, or null when none is open. */
+  currentUrl(): string | null {
+    return this.isOpen ? (this.context.pages().at(-1)?.url() ?? null) : null;
+  }
+
+  async close(): Promise<void> {
+    if (this.isOpen) await this.context.close();
+  }
+}
+
+type PlaywrightCookie = Awaited<ReturnType<BrowserContext["cookies"]>>[number];
+
+function toStoredCookie(cookie: PlaywrightCookie): StoredCookie {
+  return {
+    name: cookie.name,
+    value: cookie.value,
+    domain: cookie.domain,
+    path: cookie.path,
+    expires: cookie.expires,
+    httpOnly: cookie.httpOnly,
+    secure: cookie.secure,
+    sameSite: cookie.sameSite,
+  };
+}
+
 export class SiteSessionBrowser {
   readonly blockedRequests: BlockedRequestRecord[] = [];
   private readonly networkRequests: NetworkRequestRecord[] = [];
@@ -392,16 +559,15 @@ export class SiteSessionBrowser {
     const browserCookies = await this.context.cookies();
     return browserCookies
       .filter((cookie) => hostIsOnSite(cookie.domain.replace(/^\./, ""), this.rules.site))
-      .map((cookie) => ({
-        name: cookie.name,
-        value: cookie.value,
-        domain: cookie.domain,
-        path: cookie.path,
-        expires: cookie.expires,
-        httpOnly: cookie.httpOnly,
-        secure: cookie.secure,
-        sameSite: cookie.sameSite,
-      }));
+      .map(toStoredCookie);
+  }
+
+  /** After the person used the session in their own window (hand-off), make
+   * the pass's browser use the cookies the window ended with. */
+  async replaceSiteCookies(cookies: StoredCookie[]): Promise<void> {
+    const pageReadableCookieNames = this.rules.recipe?.cookies_readable_by_page_script ?? [];
+    await this.context.clearCookies();
+    await this.context.addCookies(cookies.map((cookie) => toInjectedCookie(cookie, pageReadableCookieNames)));
   }
 
   /** Read the site's current cookies, then close the context. */

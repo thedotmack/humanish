@@ -394,6 +394,7 @@ describe("cookie-jar MCP server over stdio", () => {
           "browser_wait_for",
           "end_pass",
           "fetch_with_pass",
+          "hand_browser_to_human",
           "list_sites_in_jar",
           "open_site_with_pass",
           "request_site_pass",

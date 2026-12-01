@@ -5,6 +5,7 @@
 //                                 relay device secret is in the Keychain.
 //   <jar home>/sessions/         encrypted site sessions (site-sessions.ts)
 //   <jar home>/audit/            JSONL audit log (audit.ts)
+//   <jar home>/open-forks/       fork profiles unpacked while in use (fork-profile.ts)
 //
 // <jar home> is ~/Library/Application Support/Cookie Jar. COOKIE_JAR_HOME
 // points it elsewhere (tests use a folder under the repo's .scratch/).
@@ -22,6 +23,7 @@ export interface CookieJarPaths {
   configFile: string;
   sessionsDirectory: string;
   auditDirectory: string;
+  openForksDirectory: string;
 }
 
 export function cookieJarPaths(homeDirectory: string = cookieJarHomeDirectory()): CookieJarPaths {
@@ -30,6 +32,7 @@ export function cookieJarPaths(homeDirectory: string = cookieJarHomeDirectory())
     configFile: path.join(homeDirectory, "jar-config.json"),
     sessionsDirectory: path.join(homeDirectory, "sessions"),
     auditDirectory: path.join(homeDirectory, "audit"),
+    openForksDirectory: path.join(homeDirectory, "open-forks"),
   };
 }
 

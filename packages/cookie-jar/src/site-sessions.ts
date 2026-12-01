@@ -31,10 +31,15 @@ export interface StoredCookie {
 
 export type SiteSessionStatus = "unchecked" | "ready" | "signed_out";
 
+/** clone = imported from the person's Chrome; fork = logged in fresh inside
+ * the jar (spec §9). A fork also keeps its whole browser profile folder,
+ * encrypted next to the record (fork-profile.ts). */
+export type SiteSessionKind = "clone" | "fork";
+
 export interface SiteSessionRecord {
   id: string;
   site: string;
-  kind: "clone";
+  kind: SiteSessionKind;
   cookies: StoredCookie[];
   userAgent: string;
   locale: string;
@@ -45,7 +50,7 @@ export interface SiteSessionRecord {
 export interface SiteSessionIndexEntry {
   id: string;
   site: string;
-  kind: "clone";
+  kind: SiteSessionKind;
   status: SiteSessionStatus;
   cookie_count: number;
   created_at: string;

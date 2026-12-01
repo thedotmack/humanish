@@ -10,13 +10,16 @@ import * as path from "node:path";
 export type AuditEvent =
   | { event: "pass_requested"; decision_id: string; site: string; access: string; duration: string; purpose: string; requested_by: string }
   | { event: "pass_granted"; pass_id: string; site: string; access: string; duration: string; expires_at: string; how: "phone_approval" | "covered_by_live_pass"; decision_id: string | null }
-  | { event: "decision_settled"; decision_id: string; kind: "site_pass" | "hold"; outcome: "approved" | "denied" | "expired"; reason: string | null }
+  | { event: "decision_settled"; decision_id: string; kind: "site_pass" | "hold" | "login" | "handoff"; outcome: "approved" | "denied" | "expired" | "handed_back"; reason: string | null }
   | { event: "pass_ended"; pass_id: string; site: string; reason: "end_pass" | "expired" | "revoked" | "server_shutdown"; rotated_cookie_count: number | null }
   | { event: "navigated"; pass_id: string; url: string }
   | { event: "request_refused"; pass_id: string; code: string; method: string; url: string }
   | { event: "hold_requested"; pass_id: string; decision_id: string; action_label: string; action_role: string; page_url: string }
   | { event: "hold_clicked"; pass_id: string; decision_id: string }
   | { event: "fetched"; pass_id: string; method: string; url: string; status: number }
+  | { event: "login_started"; decision_id: string; site: string }
+  | { event: "login_saved"; decision_id: string; site: string; kind: "fork"; status: string; cookie_count: number; profile_archive_bytes: number }
+  | { event: "handoff_started"; pass_id: string; decision_id: string; reason: string }
   | { event: "revoke_received"; decision_id: string; scope: string; accepted: boolean; reason: string | null; revoked_pass_ids: string[] };
 
 export class AuditLog {
