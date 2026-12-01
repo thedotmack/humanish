@@ -2,6 +2,9 @@
   "name": "cookie-jar",
   "private": true,
   "type": "module",
+  "bin": {
+    "cookie-jar": "dist/cli.js"
+  },
   "engines": {
     "node": ">=22"
   },
