@@ -230,6 +230,19 @@ export class JarBrowserRunner {
   }
 }
 
+/**
+ * Chrome started on a profile folder (`launchPersistentContext`) keeps the
+ * profile's session cookies (no expiry) after its last tab closes on macOS,
+ * where Chrome keeps running with no window. On Linux it does not: the
+ * browser keeps running, but once the last tab has closed the profile's
+ * session cookies are gone (GitHub Actions ubuntu-latest, installed Chrome,
+ * headless: a cookie added before the fork closed its only tab was not sent
+ * by the next tab, and a person window whose only tab closed returned no
+ * cookies). So a fork session keeps its start tab open, and a person window
+ * remembers its cookies while a tab is open (PersonWindow).
+ */
+const CHROME_KEEPS_SESSION_COOKIES_WITH_NO_TAB_OPEN = process.platform === "darwin";
+
 /** A fork's session (spec §9): its own unpacked profile folder in its own
  * headless Chrome, with the same guards as a clone. The record's cookies are
  * added on top, HttpOnly (spec §7.4) as for a clone: Chrome does not write
@@ -254,8 +267,9 @@ export async function openForkSession(options: {
   });
   const pageReadableCookieNames = options.recipe?.cookies_readable_by_page_script ?? [];
   await context.addCookies(options.session.cookies.map((cookie) => toInjectedCookie(cookie, pageReadableCookieNames)));
-  // A persistent context starts with one blank tab; the pass opens its own.
-  for (const startPage of context.pages()) await startPage.close();
+  // A persistent context starts with one blank tab. It stays open for the
+  // whole pass (the pass opens its own tabs) so the profile never has zero
+  // tabs: see CHROME_KEEPS_SESSION_COOKIES_WITH_NO_TAB_OPEN.
   const siteSessionBrowser = new SiteSessionBrowser(context, {
     site: options.session.site,
     recipe: options.recipe,
@@ -288,6 +302,13 @@ export class PersonWindow {
   private openPageCount = 0;
   private closedListeners: Array<() => void> = [];
   private contextClosed = false;
+  // The window's cookies as last read while a tab was open, for platforms
+  // where they are gone once the last tab closes
+  // (CHROME_KEEPS_SESSION_COOKIES_WITH_NO_TAB_OPEN). Re-read after each
+  // response (that is when Set-Cookie lands) and each top-level page load.
+  private cookiesWhileATabWasOpen: PlaywrightCookie[] = [];
+  private cookieReadsStarted = 0;
+  private newestCookieReadApplied = 0;
   readonly closed: Promise<void>;
 
   private constructor(
@@ -310,6 +331,26 @@ export class PersonWindow {
       this.contextClosed = true;
       this.markClosed();
     });
+    this.rememberCookies();
+    context.on("response", () => this.rememberCookies());
+    this.onPageLoaded(() => this.rememberCookies());
+  }
+
+  private rememberCookies(): void {
+    if (this.contextClosed || this.openPageCount === 0) return;
+    const readNumber = ++this.cookieReadsStarted;
+    this.context.cookies().then(
+      (cookies) => {
+        // Reads can finish out of order; an older read never replaces a newer one.
+        if (readNumber < this.newestCookieReadApplied) return;
+        this.newestCookieReadApplied = readNumber;
+        this.cookiesWhileATabWasOpen = cookies;
+      },
+      (error: unknown) => {
+        // A read still running when Chrome quits fails; that is expected.
+        if (!this.contextClosed) throw error;
+      },
+    );
   }
 
   static async open(options: {
@@ -361,12 +402,15 @@ export class PersonWindow {
     this.context.on("page", watchPage);
   }
 
-  /** The window's cookies for the site (empty once Chrome has quit). */
+  /** The window's cookies for the site. On macOS: read live, and empty once
+   * Chrome has quit. Elsewhere, once no tab is open: the cookies last read
+   * while one was (CHROME_KEEPS_SESSION_COOKIES_WITH_NO_TAB_OPEN). */
   async collectSiteCookies(site: string): Promise<StoredCookie[]> {
-    if (!this.isOpen) return [];
-    return (await this.context.cookies())
-      .filter((cookie) => hostIsOnSite(cookie.domain.replace(/^\./, ""), site))
-      .map(toStoredCookie);
+    let cookies: PlaywrightCookie[];
+    if (this.isOpen && (this.openPageCount > 0 || CHROME_KEEPS_SESSION_COOKIES_WITH_NO_TAB_OPEN)) cookies = await this.context.cookies();
+    else if (CHROME_KEEPS_SESSION_COOKIES_WITH_NO_TAB_OPEN) cookies = [];
+    else cookies = this.cookiesWhileATabWasOpen;
+    return cookies.filter((cookie) => hostIsOnSite(cookie.domain.replace(/^\./, ""), site)).map(toStoredCookie);
   }
 
   /** URL of the window's last open tab, or null when none is open. */
