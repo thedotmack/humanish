@@ -1,0 +1,28 @@
+{
+  "check_url": "https://github.com/settings/profile",
+  "login_url": "https://github.com/login",
+  "always_blocked": [
+    "/settings/security",
+    "/settings/tokens",
+    "/settings/personal-access-tokens",
+    "/settings/keys",
+    "/settings/applications",
+    "/settings/admin",
+    "/settings/emails",
+    "/sessions",
+    "/settings/auth",
+    "/login/oauth/authorize",
+    "/settings/apps/authorizations",
+    "/settings/developers"
+  ],
+  "hold_words": [
+    "comment",
+    "create secret gist",
+    "create public gist",
+    "make public",
+    "squash and merge",
+    "rebase and merge",
+    "submit review"
+  ],
+  "extra_hosts": ["github.githubassets.com", "avatars.githubusercontent.com", "api.github.com"]
+}
