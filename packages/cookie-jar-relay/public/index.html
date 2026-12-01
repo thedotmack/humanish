@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Cookie Jar</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Cookie Jar" />
+    <meta name="theme-color" content="#ffffff" />
+    <style>
+      :root { color-scheme: light dark; font-family: -apple-system, system-ui, sans-serif; }
+      body { margin: 0; padding: max(16px, env(safe-area-inset-top)) 16px 32px; max-width: 32rem; margin-inline: auto; line-height: 1.4; }
+      h1 { font-size: 1.4rem; }
+      button { display: block; width: 100%; font: inherit; font-size: 1.05rem; padding: 14px; margin: 10px 0; border-radius: 12px; border: 1px solid #8884; background: #0a7cff; color: #fff; }
+      button.secondary { background: transparent; color: inherit; }
+      .card { border: 1px solid #8884; border-radius: 12px; padding: 12px; margin: 12px 0; }
+      .muted { opacity: 0.7; }
+      .code { font-size: 2.2rem; letter-spacing: 0.3rem; font-variant-numeric: tabular-nums; text-align: center; }
+      .error { color: #d22; }
+      img { max-width: 100%; border-radius: 8px; }
+    </style>
+  </head>
+  <body>
+    <main id="app"><p class="muted">Loading…</p></main>
+    <script type="module" src="/build/approver.js"></script>
+  </body>
+</html>
