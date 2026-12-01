@@ -19,6 +19,12 @@ export const JAR_KEY_KEYCHAIN_LOCATION: KeychainItemLocation = {
   account: "jar-key",
 };
 
+/** The relay's Mac device secret (from POST /api/jars), next to the jar key. */
+export const RELAY_DEVICE_SECRET_KEYCHAIN_LOCATION: KeychainItemLocation = {
+  service: "Cookie Jar",
+  account: "relay-device-secret",
+};
+
 // `security` exit codes (Security framework OSStatus values, truncated).
 const SECURITY_EXIT_ITEM_NOT_FOUND = 44; // errSecItemNotFound
 const SECURITY_EXIT_DUPLICATE_ITEM = 45; // errSecDuplicateItem
@@ -70,7 +76,8 @@ function runSecurityCommand(
   });
 }
 
-async function findStoredKeyBase64(location: KeychainItemLocation): Promise<string | null> {
+/** Read a generic-password item's value, or null when there is none. */
+export async function readKeychainSecret(location: KeychainItemLocation): Promise<string | null> {
   const result = await runSecurityCommand([
     "find-generic-password",
     "-s",
@@ -95,7 +102,7 @@ async function findStoredKeyBase64(location: KeychainItemLocation): Promise<stri
 export async function getOrCreateJarKey(
   location: KeychainItemLocation = JAR_KEY_KEYCHAIN_LOCATION,
 ): Promise<CryptoKey> {
-  const existingKeyBase64 = await findStoredKeyBase64(location);
+  const existingKeyBase64 = await readKeychainSecret(location);
   if (existingKeyBase64 !== null) {
     return importJarKey(Buffer.from(existingKeyBase64, "base64"));
   }
@@ -114,7 +121,7 @@ export async function getOrCreateJarKey(
     );
   }
 
-  const storedKeyBase64 = await findStoredKeyBase64(location);
+  const storedKeyBase64 = await readKeychainSecret(location);
   if (storedKeyBase64 === null) {
     throw new Error("macOS Keychain write reported success but the jar key is not there");
   }
@@ -124,4 +131,23 @@ export async function getOrCreateJarKey(
     throw new Error("macOS Keychain stored a different jar key than the one written");
   }
   return importJarKey(Buffer.from(storedKeyBase64, "base64"));
+}
+
+/**
+ * Create or replace (`-U`) a generic-password item. The value goes through
+ * stdin, never argv. Reads it back to confirm, because `security` exits 0 even
+ * when the two prompted values differ.
+ */
+export async function writeKeychainSecret(location: KeychainItemLocation, secret: string): Promise<void> {
+  if (secret.includes("\n")) throw new Error("a Keychain secret must be one line");
+  const result = await runSecurityCommand(
+    ["add-generic-password", "-U", "-s", location.service, "-a", location.account, "-w"],
+    `${secret}\n${secret}\n`,
+  );
+  if (result.exitCode !== 0) {
+    throw new Error(`macOS Keychain write failed (exit ${result.exitCode}): ${result.stderr.trim()}`);
+  }
+  if ((await readKeychainSecret(location)) !== secret) {
+    throw new Error(`macOS Keychain stored a different value than the one written for ${location.account}`);
+  }
 }

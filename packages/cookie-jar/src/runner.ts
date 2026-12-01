@@ -67,6 +67,9 @@ const GENERIC_ALWAYS_BLOCKED_WORDS = [
 
 const STATE_CHANGING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
+// Spec §7.3: never shown to the agent.
+const HEADERS_NEVER_RETURNED = new Set(["cookie", "set-cookie", "authorization"]);
+
 /** `origin + path` for http(s) URLs; only the scheme for anything else. Query
  * strings and fragments can carry tokens, so they are never recorded. */
 export function urlWithoutQuery(url: string): string {
@@ -340,11 +343,53 @@ export class SiteSessionBrowser {
     return [...this.networkRequests];
   }
 
-  /** Read the site's current cookies (for the rotation save), then close the
-   * context. Cookies of other hosts (CDNs, extra hosts) are not kept. */
-  async closeAndCollectSiteCookies(): Promise<StoredCookie[]> {
+  /**
+   * fetch_with_pass: an HTTP request sent by this browser context
+   * (`context.request`, which "will populate request cookies from the context
+   * and update context cookies from the response", Playwright 1.65.1
+   * APIRequestContext.fetch). Such requests do not pass through
+   * context.route, so the same site lock, always-blocked and read rules are
+   * applied here, as for a top-level navigation. Redirects are not followed
+   * (`maxRedirects: 0`): each hop would need its own check, so the 3xx is
+   * returned and the agent asks again. Cookie, Set-Cookie and Authorization
+   * headers are removed from what is returned (spec §7.3).
+   */
+  async fetchWithSession(request: {
+    url: string;
+    method: string;
+    body: string | null;
+    headers: Record<string, string>;
+  }): Promise<{ status: number; headers: Record<string, string>; bodyText: string }> {
+    const method = request.method.toUpperCase();
+    const parsedUrl = new URL(request.url);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      this.refuse("out_of_scope", method, request.url, `only http(s) URLs can be fetched, got ${parsedUrl.protocol}`);
+    }
+    const refusal = decideRequest(
+      { url: request.url, method, isNavigation: true, isTopLevelFrame: true, postData: request.body },
+      this.rules,
+    );
+    if (refusal !== null) {
+      this.refuse(refusal, method, request.url, `${method} ${urlWithoutQuery(request.url)} is ${refusal} for a ${this.rules.access} pass on ${this.rules.site}`);
+    }
+    const response = await this.context.request.fetch(request.url, {
+      method,
+      headers: request.headers,
+      maxRedirects: 0,
+      failOnStatusCode: false,
+      ...(request.body === null ? {} : { data: request.body }),
+    });
+    const returnedHeaders = Object.fromEntries(
+      Object.entries(response.headers()).filter(([headerName]) => !HEADERS_NEVER_RETURNED.has(headerName.toLowerCase())),
+    );
+    this.networkRequests.push({ method, url: urlWithoutQuery(request.url), status: response.status() });
+    return { status: response.status(), headers: returnedHeaders, bodyText: await response.text() };
+  }
+
+  /** The site's current cookies (for the rotation save). Cookies of other
+   * hosts (CDNs, extra hosts) are not kept. */
+  async collectSiteCookies(): Promise<StoredCookie[]> {
     const browserCookies = await this.context.cookies();
-    await this.context.close();
     return browserCookies
       .filter((cookie) => hostIsOnSite(cookie.domain.replace(/^\./, ""), this.rules.site))
       .map((cookie) => ({
@@ -357,5 +402,12 @@ export class SiteSessionBrowser {
         secure: cookie.secure,
         sameSite: cookie.sameSite,
       }));
+  }
+
+  /** Read the site's current cookies, then close the context. */
+  async closeAndCollectSiteCookies(): Promise<StoredCookie[]> {
+    const siteCookies = await this.collectSiteCookies();
+    await this.context.close();
+    return siteCookies;
   }
 }

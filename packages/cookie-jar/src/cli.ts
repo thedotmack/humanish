@@ -2,18 +2,23 @@
 // cookie-jar CLI.
 //   cookie-jar add <site> --chrome-profile "<Chrome profile directory>"
 //   cookie-jar list
-// Never prints cookie values.
+//   cookie-jar pair --relay <relay url>
+// Never prints cookie values or secrets.
 
+import * as readline from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { addSiteFromChrome } from "./add-site.js";
 import { listChromeProfiles } from "./chrome-import.js";
-import { getOrCreateJarKey } from "./keychain.js";
+import { cookieJarPaths } from "./jar-config.js";
+import { getOrCreateJarKey, RELAY_DEVICE_SECRET_KEYCHAIN_LOCATION, writeKeychainSecret } from "./keychain.js";
+import { pairPhone } from "./pair.js";
 import { DEFAULT_SESSIONS_DIRECTORY } from "./session-store.js";
 import { listSiteSessions } from "./site-sessions.js";
 
 const USAGE = `usage:
   cookie-jar add <site> --chrome-profile "<Chrome profile directory, e.g. Profile 1>"
-  cookie-jar list`;
+  cookie-jar list
+  cookie-jar pair --relay <relay url, e.g. https://cookie-jar-relay.<account>.workers.dev>`;
 
 async function runAddCommand(positionals: string[], chromeProfileDirectoryName: string | undefined): Promise<number> {
   const site = positionals[0]?.toLowerCase();
@@ -55,14 +60,38 @@ async function runListCommand(): Promise<number> {
   return 0;
 }
 
+async function runPairCommand(relayUrl: string | undefined): Promise<number> {
+  if (relayUrl === undefined) {
+    console.error(USAGE);
+    return 2;
+  }
+  const config = await pairPhone({
+    relayUrl,
+    configFile: cookieJarPaths().configFile,
+    storeRelayDeviceSecret: (secret) => writeKeychainSecret(RELAY_DEVICE_SECRET_KEYCHAIN_LOCATION, secret),
+    confirmMatchCode: async (matchCode) => {
+      const prompt = readline.createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        const answer = await prompt.question(`Your phone should show ${matchCode}. Same code? [y/N] `);
+        return answer.trim().toLowerCase() === "y";
+      } finally {
+        prompt.close();
+      }
+    },
+    print: (line) => console.log(line),
+  });
+  return config === null ? 1 : 0;
+}
+
 async function main(): Promise<number> {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
-    options: { "chrome-profile": { type: "string" } },
+    options: { "chrome-profile": { type: "string" }, relay: { type: "string" } },
   });
   const [command, ...commandArguments] = positionals;
   if (command === "add") return runAddCommand(commandArguments, values["chrome-profile"]);
   if (command === "list") return runListCommand();
+  if (command === "pair") return runPairCommand(values.relay);
   console.error(USAGE);
   return 2;
 }

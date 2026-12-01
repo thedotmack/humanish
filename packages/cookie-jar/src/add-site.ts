@@ -3,7 +3,7 @@
 
 import { randomUUID } from "node:crypto";
 import { chromeUserAgent, readSiteCookiesFromChrome } from "./chrome-import.js";
-import { loadRecipeForSite, type SiteRecipe } from "./recipes.js";
+import { isLoginPageUrl, loadRecipeForSite, type SiteRecipe } from "./recipes.js";
 import { JarBrowserRunner } from "./runner.js";
 import {
   findSiteSessionEntry,
@@ -33,9 +33,7 @@ export async function checkSiteSignedIn(
   try {
     const page = await siteBrowser.newPage();
     await siteBrowser.navigate(page, recipe.check_url);
-    const finalPath = new URL(page.url()).pathname;
-    const loginPath = new URL(recipe.login_url).pathname;
-    status = finalPath === loginPath || finalPath.startsWith(`${loginPath}/`) ? "signed_out" : "ready";
+    status = isLoginPageUrl(page.url(), recipe) ? "signed_out" : "ready";
   } catch (error) {
     await siteBrowser.closeAndCollectSiteCookies();
     throw error;

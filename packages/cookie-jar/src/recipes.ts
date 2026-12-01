@@ -35,3 +35,11 @@ export async function loadRecipeForSite(site: string): Promise<SiteRecipe | null
   }
   return JSON.parse(recipeJson) as SiteRecipe;
 }
+
+/** True when a page URL is the recipe's login page (or below it): the site
+ * bounced the session to sign-in, i.e. the saved session is signed out. */
+export function isLoginPageUrl(pageUrl: string, recipe: SiteRecipe): boolean {
+  const pagePath = new URL(pageUrl).pathname;
+  const loginPath = new URL(recipe.login_url).pathname;
+  return pagePath === loginPath || pagePath.startsWith(`${loginPath}/`);
+}
