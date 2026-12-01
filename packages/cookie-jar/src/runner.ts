@@ -1,0 +1,361 @@
+// The jar-controlled browser. The cookie is used here, on the trusted side,
+// and never handed to the agent: the agent only ever gets wrapped actions
+// (navigate, snapshot, type, ...) through these methods.
+//
+// Guards (plan Phase 3, spec §5 and §7):
+//   - one browser per runner, one context per site session
+//   - cookies injected HttpOnly unless the recipe lists them as page-readable
+//   - site lock: top-level navigations (incl. form posts) only to the site,
+//     its subdomains and the recipe's extra hosts
+//   - read access: no POST/PUT/PATCH/DELETE to the site, except GraphQL
+//     bodies without a mutation
+//   - always-blocked pages (recipe paths + generic words) are never opened
+//   - typing into a password field is refused
+//   - network results carry method, URL without query and status only
+//
+// Playwright 1.65.1 APIs used (types: playwright-core/types/types.d.ts):
+//   chromium.launch({ channel, headless, chromiumSandbox })  https://playwright.dev/docs/api/class-browsertype#browser-type-launch
+//   browser.newContext({ serviceWorkers: 'block', ... })      https://playwright.dev/docs/api/class-browser#browser-new-context
+//   context.addCookies / context.cookies                      https://playwright.dev/docs/api/class-browsercontext#browser-context-add-cookies
+//   context.route(pattern, handler), route.abort(errorCode)   https://playwright.dev/docs/api/class-browsercontext#browser-context-route
+//   page.ariaSnapshot({ mode: 'ai' }), page.getByRef(ref)     https://playwright.dev/docs/api/class-page#page-aria-snapshot
+// Playwright drives Chrome over a pipe by default (no TCP debugging port);
+// this file never passes --remote-debugging-* or --user-data-dir.
+
+import { chromium, type Browser, type BrowserContext, type Page, type Request, type Route } from "playwright";
+import type { SiteRecipe } from "./recipes.js";
+import type { SiteSessionRecord, StoredCookie } from "./site-sessions.js";
+
+export type PassAccess = "read" | "act";
+export type RefusalCode = "out_of_scope" | "blocked_always";
+
+/** A guard said no. `code` is the agent-facing error (spec §6). */
+export class JarRefusal extends Error {
+  constructor(
+    readonly code: RefusalCode,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export interface BlockedRequestRecord {
+  reason: RefusalCode;
+  method: string;
+  url: string; // without query string
+}
+
+export interface NetworkRequestRecord {
+  method: string;
+  url: string; // without query string
+  status: number;
+}
+
+// Spec §5 "Always blocked on every pass": generic URL words for password,
+// 2FA, token/API-key, OAuth consent, account deletion and export pages.
+const GENERIC_ALWAYS_BLOCKED_WORDS = [
+  "password",
+  "2fa",
+  "two-factor",
+  "security",
+  "tokens",
+  "api-keys",
+  "oauth/authorize",
+  "delete account",
+  "export",
+];
+
+const STATE_CHANGING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/** `origin + path` for http(s) URLs; only the scheme for anything else. Query
+ * strings and fragments can carry tokens, so they are never recorded. */
+export function urlWithoutQuery(url: string): string {
+  const parsedUrl = new URL(url);
+  if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+    return parsedUrl.protocol;
+  }
+  return `${parsedUrl.origin}${parsedUrl.pathname}`;
+}
+
+export function hostIsOnSite(host: string, site: string): boolean {
+  return host === site || host.endsWith(`.${site}`);
+}
+
+// Lowercase, percent-decode and fold '-', '_', '+' and whitespace to one
+// space, so "two-factor", "two_factor" and "Two%20Factor" all match.
+function normalizeForWordMatch(text: string): string {
+  let decodedText = text;
+  try {
+    decodedText = decodeURIComponent(text);
+  } catch {
+    // Malformed %-escape: match the raw text instead (still lowercased below).
+  }
+  return decodedText.toLowerCase().replace(/[-_+\s]+/g, " ");
+}
+
+const NORMALIZED_GENERIC_ALWAYS_BLOCKED_WORDS = GENERIC_ALWAYS_BLOCKED_WORDS.map(normalizeForWordMatch);
+
+export function isAlwaysBlockedUrl(url: URL, site: string, recipe: SiteRecipe | null): boolean {
+  const lowercasePath = url.pathname.toLowerCase();
+  if (
+    recipe !== null &&
+    hostIsOnSite(url.hostname, site) &&
+    recipe.always_blocked.some((blockedPathPrefix) => lowercasePath.startsWith(blockedPathPrefix.toLowerCase()))
+  ) {
+    return true;
+  }
+  const normalizedPath = normalizeForWordMatch(url.pathname);
+  return NORMALIZED_GENERIC_ALWAYS_BLOCKED_WORDS.some((word) => normalizedPath.includes(word));
+}
+
+/** True only for a JSON GraphQL body (one operation or a batch) where every
+ * operation has a `query` string that contains no `mutation`. Anything else,
+ * including persisted queries without a `query` string, counts as a write. */
+export function isGraphqlReadOnlyBody(postData: string | null): boolean {
+  if (postData === null) return false;
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(postData);
+  } catch {
+    return false; // Not JSON, so not a GraphQL body: treated as a write.
+  }
+  const operations = Array.isArray(parsedBody) ? parsedBody : [parsedBody];
+  return (
+    operations.length > 0 &&
+    operations.every((operation) => {
+      const query = (operation as { query?: unknown } | null)?.query;
+      return typeof query === "string" && !/\bmutation\b/.test(query);
+    })
+  );
+}
+
+export interface RequestFacts {
+  url: string;
+  method: string;
+  isNavigation: boolean;
+  isTopLevelFrame: boolean;
+  postData: string | null;
+}
+
+export interface SiteRules {
+  site: string;
+  recipe: SiteRecipe | null;
+  access: PassAccess;
+}
+
+/** Decide one request: null = allowed, otherwise the refusal code. */
+export function decideRequest(request: RequestFacts, rules: SiteRules): RefusalCode | null {
+  const parsedUrl = new URL(request.url);
+  const hostIsAllowed =
+    hostIsOnSite(parsedUrl.hostname, rules.site) ||
+    (rules.recipe?.extra_hosts.includes(parsedUrl.hostname) ?? false);
+  if (request.isNavigation) {
+    if (request.isTopLevelFrame && !hostIsAllowed) return "out_of_scope";
+    if (isAlwaysBlockedUrl(parsedUrl, rules.site, rules.recipe)) return "blocked_always";
+  }
+  if (
+    rules.access === "read" &&
+    hostIsAllowed &&
+    STATE_CHANGING_METHODS.has(request.method) &&
+    !isGraphqlReadOnlyBody(request.postData)
+  ) {
+    return "out_of_scope";
+  }
+  return null;
+}
+
+type PlaywrightAddCookie = Parameters<BrowserContext["addCookies"]>[0][number];
+
+function toInjectedCookie(cookie: StoredCookie, pageReadableCookieNames: string[]): PlaywrightAddCookie {
+  const httpOnly = pageReadableCookieNames.includes(cookie.name) ? cookie.httpOnly : true;
+  if (cookie.name.startsWith("__Host-")) {
+    // A __Host- cookie must have no Domain attribute, path "/" and Secure, so it
+    // is set by URL (rule copied from endless src/box/cookie-inject.mjs toCookieParam).
+    return {
+      name: cookie.name,
+      value: cookie.value,
+      url: `https://${cookie.domain.replace(/^\./, "")}/`,
+      expires: cookie.expires,
+      httpOnly,
+      sameSite: cookie.sameSite,
+    };
+  }
+  return { ...cookie, httpOnly };
+}
+
+export class JarBrowserRunner {
+  private constructor(private readonly browser: Browser) {}
+
+  /** One Chrome per runner. `channel: "chrome"` runs the installed Google
+   * Chrome (the same browser the cookies were imported from) instead of
+   * Playwright's bundled build. */
+  static async launch(): Promise<JarBrowserRunner> {
+    const browser = await chromium.launch({ channel: "chrome", headless: true, chromiumSandbox: true });
+    return new JarBrowserRunner(browser);
+  }
+
+  /** A fresh context holding one site session's cookies and guards. */
+  async openSiteSession(options: {
+    session: SiteSessionRecord;
+    recipe: SiteRecipe | null;
+    access: PassAccess;
+  }): Promise<SiteSessionBrowser> {
+    const context = await this.browser.newContext({
+      serviceWorkers: "block",
+      userAgent: options.session.userAgent,
+      locale: options.session.locale,
+      timezoneId: options.session.timezoneId,
+    });
+    const pageReadableCookieNames = options.recipe?.cookies_readable_by_page_script ?? [];
+    await context.addCookies(
+      options.session.cookies.map((cookie) => toInjectedCookie(cookie, pageReadableCookieNames)),
+    );
+    const siteSessionBrowser = new SiteSessionBrowser(context, {
+      site: options.session.site,
+      recipe: options.recipe,
+      access: options.access,
+    });
+    await siteSessionBrowser.installGuards();
+    return siteSessionBrowser;
+  }
+
+  async close(): Promise<void> {
+    await this.browser.close();
+  }
+}
+
+export class SiteSessionBrowser {
+  readonly blockedRequests: BlockedRequestRecord[] = [];
+  private readonly networkRequests: NetworkRequestRecord[] = [];
+
+  constructor(
+    private readonly context: BrowserContext,
+    private readonly rules: SiteRules,
+  ) {}
+
+  /** @internal called once by JarBrowserRunner.openSiteSession. */
+  async installGuards(): Promise<void> {
+    this.context.on("response", (response) => {
+      this.networkRequests.push({
+        method: response.request().method(),
+        url: urlWithoutQuery(response.url()),
+        status: response.status(),
+      });
+    });
+    await this.context.route("**/*", (route: Route, request: Request) => this.guardRequest(route, request));
+  }
+
+  private async guardRequest(route: Route, request: Request): Promise<void> {
+    const refusal = decideRequest(
+      {
+        url: request.url(),
+        method: request.method(),
+        isNavigation: request.isNavigationRequest(),
+        isTopLevelFrame: request.isNavigationRequest() && request.frame().parentFrame() === null,
+        postData: request.postData(),
+      },
+      this.rules,
+    );
+    if (refusal === null) {
+      await route.fallback();
+      return;
+    }
+    this.blockedRequests.push({ reason: refusal, method: request.method(), url: urlWithoutQuery(request.url()) });
+    await route.abort("blockedbyclient");
+  }
+
+  private refuse(code: RefusalCode, method: string, url: string, message: string): never {
+    this.blockedRequests.push({ reason: code, method, url: urlWithoutQuery(url) });
+    throw new JarRefusal(code, message);
+  }
+
+  async newPage(): Promise<Page> {
+    return this.context.newPage();
+  }
+
+  /** Open a URL in the page, refusing off-site and always-blocked URLs. */
+  async navigate(page: Page, url: string): Promise<void> {
+    const parsedUrl = new URL(url);
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      this.refuse("out_of_scope", "GET", url, `only http(s) URLs can be opened, got ${parsedUrl.protocol}`);
+    }
+    const refusal = decideRequest(
+      { url, method: "GET", isNavigation: true, isTopLevelFrame: true, postData: null },
+      this.rules,
+    );
+    if (refusal !== null) {
+      this.refuse(refusal, "GET", url, `${urlWithoutQuery(url)} is ${refusal} for a ${this.rules.site} pass`);
+    }
+    const blockedCountBeforeNavigation = this.blockedRequests.length;
+    try {
+      // Playwright's default navigation timeout (30 s) is kept.
+      await page.goto(url);
+    } catch (error) {
+      // A guard aborted the navigation (e.g. a hop the route handler saw):
+      // report the guard's reason instead of Chrome's net::ERR_BLOCKED_BY_CLIENT.
+      const blockedNavigation = this.blockedRequests.slice(blockedCountBeforeNavigation).find((blocked) => blocked.method === "GET");
+      if (blockedNavigation !== undefined) {
+        throw new JarRefusal(blockedNavigation.reason, `${blockedNavigation.url} is ${blockedNavigation.reason} for a ${this.rules.site} pass`);
+      }
+      throw error;
+    }
+    await this.assertPageIsInScope(page);
+  }
+
+  /** Redirects are not routed (Playwright calls a route handler only for the
+   * first URL of a redirect chain), so after any navigation the final URL is
+   * checked too. An out-of-scope page is replaced with about:blank before
+   * anything from it can reach the agent. */
+  async assertPageIsInScope(page: Page): Promise<void> {
+    const finalUrl = page.url();
+    if (finalUrl === "about:blank") return;
+    const refusal = decideRequest(
+      { url: finalUrl, method: "GET", isNavigation: true, isTopLevelFrame: true, postData: null },
+      this.rules,
+    );
+    if (refusal === null) return;
+    await page.goto("about:blank");
+    this.refuse(refusal, "GET", finalUrl, `redirected to ${urlWithoutQuery(finalUrl)}, which is ${refusal}`);
+  }
+
+  /** Aria snapshot with [ref=eN] element references for the agent. */
+  async snapshot(page: Page): Promise<string> {
+    return page.ariaSnapshot({ mode: "ai" });
+  }
+
+  /** Type into the element with this snapshot ref. Password fields are refused. */
+  async typeText(page: Page, ref: string, text: string): Promise<void> {
+    const target = page.getByRef(ref);
+    const typeAttribute = (await target.getAttribute("type"))?.toLowerCase();
+    // autocomplete="current-password"/"new-password" also catches a password
+    // field whose "show password" toggle switched it to type="text".
+    const autocompleteAttribute = (await target.getAttribute("autocomplete"))?.toLowerCase() ?? "";
+    if (typeAttribute === "password" || autocompleteAttribute.includes("password")) {
+      throw new JarRefusal("blocked_always", "typing into a password field is never allowed");
+    }
+    await target.fill(text);
+  }
+
+  listNetworkRequests(): NetworkRequestRecord[] {
+    return [...this.networkRequests];
+  }
+
+  /** Read the site's current cookies (for the rotation save), then close the
+   * context. Cookies of other hosts (CDNs, extra hosts) are not kept. */
+  async closeAndCollectSiteCookies(): Promise<StoredCookie[]> {
+    const browserCookies = await this.context.cookies();
+    await this.context.close();
+    return browserCookies
+      .filter((cookie) => hostIsOnSite(cookie.domain.replace(/^\./, ""), this.rules.site))
+      .map((cookie) => ({
+        name: cookie.name,
+        value: cookie.value,
+        domain: cookie.domain,
+        path: cookie.path,
+        expires: cookie.expires,
+        httpOnly: cookie.httpOnly,
+        secure: cookie.secure,
+        sameSite: cookie.sameSite,
+      }));
+  }
+}
