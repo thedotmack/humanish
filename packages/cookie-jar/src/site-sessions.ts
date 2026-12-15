@@ -9,6 +9,7 @@
 // v0.1 keeps one session per site: saving a site that is already in the jar
 // reuses its session id and replaces it.
 
+import { createRequire } from "node:module";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { readSession, writeSessionAtomic } from "./session-store.js";
@@ -84,7 +85,7 @@ async function writeIndexAtomic(
   await fs.mkdir(sessionsDirectory, { recursive: true, mode: 0o700 });
   await fs.chmod(sessionsDirectory, 0o700);
   const indexPath = path.join(sessionsDirectory, INDEX_FILE_NAME);
-  const tmpPath = `${indexPath}.tmp`;
+  const tmpPath = `${indexPath}.${globalThis.crypto.randomUUID()}.tmp`;
   await fs.writeFile(tmpPath, `${JSON.stringify(entries, null, 2)}\n`, { mode: 0o600 });
   await fs.rename(tmpPath, indexPath);
 }
@@ -102,6 +103,33 @@ export async function saveSiteSession(
   record: SiteSessionRecord,
   status: SiteSessionStatus,
 ): Promise<void> {
+  // Serialize locally before taking the cross-process lock. Otherwise a
+  // second synchronous BEGIN could block the first writer's async I/O.
+  const previous = saves;
+  let release!: () => void;
+  saves = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
+  try {
+    await fs.mkdir(location.sessionsDirectory, { recursive: true, mode: 0o700 });
+    await fs.chmod(location.sessionsDirectory, 0o700);
+    // Empty database, used for its OS-backed lock only. A crash releases
+    // the transaction automatically. Never store cookie material here.
+    const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as typeof import("node:sqlite");
+    const guard = new DatabaseSync(path.join(location.sessionsDirectory, ".save-lock.sqlite"));
+    try {
+      guard.exec("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE");
+      await saveUnderLock(location, record, status);
+    } finally {
+      guard.close();
+    }
+  } finally {
+    release();
+  }
+}
+
+let saves: Promise<void> = Promise.resolve();
+
+async function saveUnderLock(location: SiteSessionStoreLocation, record: SiteSessionRecord, status: SiteSessionStatus): Promise<void> {
   await writeSessionAtomic({
     jarKey: location.jarKey,
     sessionsDirectory: location.sessionsDirectory,

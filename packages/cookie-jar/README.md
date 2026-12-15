@@ -26,7 +26,7 @@ Stuck on a captcha or a 2FA prompt mid-task? The agent calls `hand_browser_to_hu
 
 ## Setup
 
-You need: a Mac, Google Chrome, Node 22 or newer, pnpm, a Cloudflare account, and an iPhone with Face ID.
+You need: a Mac, Google Chrome, Node 22.13+ (22.x), 23.4+ (23.x) or 24+ with built-in SQLite, pnpm, a Cloudflare account, and an iPhone with Face ID.
 
 ### 1. Build
 

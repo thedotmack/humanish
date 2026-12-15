@@ -6,7 +6,7 @@
     "cookie-jar": "dist/cli.js"
   },
   "engines": {
-    "node": ">=22"
+    "node": "^22.13.0 || >=23.4.0"
   },
   "scripts": {
     "build": "tsc",

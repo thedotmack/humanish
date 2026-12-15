@@ -42,10 +42,17 @@ afterEach(async () => {
 });
 
 describe("saveSiteSession", () => {
+  it("retains every site when saves overlap", async () => {
+    const records = Array.from({ length: 12 }, (_, i) => ({ ...fixtureRecord("s" + i), site: i + ".example.test" }));
+    await Promise.all(records.map((record) => saveSiteSession(storeLocation, record, "ready")));
+    const entries = await listSiteSessions(storeLocation.sessionsDirectory);
+    expect(entries.map((e) => e.site).sort()).toEqual(records.map((e) => e.site).sort());
+    for (const record of records) expect(await loadSiteSession(storeLocation, record.site)).toEqual(record);
+  });
   it("writes no cookie name or value in plaintext anywhere in the jar folder", async () => {
     await saveSiteSession(storeLocation, fixtureRecord("s1"), "ready");
     const fileNames = await fs.readdir(storeLocation.sessionsDirectory);
-    expect(fileNames.sort()).toEqual(["index.json", "s1.bin"]);
+    expect(fileNames.sort()).toEqual([".save-lock.sqlite", "index.json", "s1.bin"]);
     for (const fileName of fileNames) {
       const fileText = (await fs.readFile(path.join(storeLocation.sessionsDirectory, fileName))).toString("latin1");
       expect(fileText.includes(KNOWN_COOKIE_VALUE)).toBe(false);

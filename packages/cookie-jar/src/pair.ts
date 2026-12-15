@@ -1,7 +1,7 @@
 // `cookie-jar pair --relay <url>`: make the phone's passkey the jar's approver
 // (spec §4 "Pairing, once"; plan Phase 4 item 3; cookie-jar-relay README).
 //
-//   1. POST <relay>/api/jars -> { jar_id, mac_device_secret } (secret -> Keychain)
+//   1. POST <relay>/api/jars -> { jar_id, mac_device_secret } (keep the candidate in memory)
 //   2. Mac WebSocket; registration options generated HERE (rpID = relay host)
 //      and published with pairing_start; the person opens the pairing link
 //   3. the phone creates a passkey; the relay forwards pairing_response
@@ -53,7 +53,6 @@ export async function pairPhone(options: PairPhoneOptions): Promise<JarConfig | 
     throw new Error(`the relay refused to create a jar: HTTP ${createResponse.status} ${await createResponse.text()}`);
   }
   const created = (await createResponse.json()) as CreateJarResponse;
-  await options.storeRelayDeviceSecret(created.mac_device_secret);
 
   const pairingCode = randomBytes(PAIRING_CODE_BYTES).toString("base64url");
   const registrationOptions = await generateRegistrationOptions({
@@ -147,6 +146,8 @@ export async function pairPhone(options: PairPhoneOptions): Promise<JarConfig | 
       },
       paired_at: new Date().toISOString(),
     };
+    // Never replace a working pairing on timeout, denial or failed verification.
+    await options.storeRelayDeviceSecret(created.mac_device_secret);
     await writeJarConfig(options.configFile, config);
     options.print("Paired. Approvals from this phone's passkey are the only ones the jar accepts.");
     return config;

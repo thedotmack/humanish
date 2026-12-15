@@ -64,7 +64,9 @@ function handleFixtureRequest(request: http.IncomingMessage, response: http.Serv
   });
   const sendHtml = (html: string, headers: http.OutgoingHttpHeaders = {}) => {
     response.writeHead(200, { "content-type": "text/html", ...headers });
-    response.end(html);
+    // A delayed favicon fetch from the previous page can land after the next
+    // test resets its request log. Keep fixture icons entirely in the page.
+    response.end(html.replace("<title>", '<link rel="icon" href="data:,"><title>'));
   };
   switch (requestPath) {
     case "/links":

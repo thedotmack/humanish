@@ -187,11 +187,17 @@ export class Relay extends DurableObject<RelayEnv> {
       throw new HttpError(401, "unknown Mac device secret");
     }
 
+    // A reconnect replaces only the socket for this MCP process. The header
+    // is a routing key within the authenticated jar, never a credential.
+    const owner = request.headers.get("X-Jar-Connection") ?? "legacy";
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(owner)) throw new HttpError(400, "invalid connection id");
     for (const olderMacSocket of this.ctx.getWebSockets(MAC_SOCKET_TAG)) {
+      if ((olderMacSocket.deserializeAttachment()?.owner ?? "legacy") !== owner) continue;
       olderMacSocket.close(CLOSE_CODE_REPLACED_BY_NEWER_MAC_CONNECTION, "replaced by a newer Mac connection");
     }
     const { 0: macEnd, 1: relayEnd } = new WebSocketPair();
     this.ctx.acceptWebSocket(relayEnd, [MAC_SOCKET_TAG]);
+    relayEnd.serializeAttachment({ owner });
 
     // Re-send everything the phone said while the Mac was away, oldest first.
     this.deleteExpiredRows(Date.now());
@@ -216,7 +222,7 @@ export class Relay extends DurableObject<RelayEnv> {
       if (!isJsonObject(message)) throw new RejectedMacMessage("message must be a JSON object");
       messageType = typeof message.type === "string" ? message.type : null;
       this.deleteExpiredRows(Date.now());
-      await this.handleMacMessage(message);
+      await this.handleMacMessage(message, macSocket.deserializeAttachment()?.owner ?? "legacy");
     } catch (error) {
       // Every failure is reported to the Mac. Unexpected ones (bugs, storage
       // limits) are also rethrown so they show up in the Worker's logs.
@@ -237,7 +243,7 @@ export class Relay extends DurableObject<RelayEnv> {
     macSocket.close(code === 1005 || code === 1006 ? 1000 : code, reason);
   }
 
-  private async handleMacMessage(message: MacToRelayMessage): Promise<void> {
+  private async handleMacMessage(message: MacToRelayMessage, owner: string): Promise<void> {
     switch (message.type) {
       case "pairing_start":
         return this.startPairing(message);
@@ -249,7 +255,10 @@ export class Relay extends DurableObject<RelayEnv> {
         if (!Array.isArray(message.live_passes)) throw new RejectedMacMessage("live_passes must be an array");
         this.ctx.storage.sql.exec(
           "INSERT OR REPLACE INTO live_passes (singleton, live_passes_json, updated_at) VALUES (1, ?, ?)",
-          JSON.stringify(message.live_passes),
+          JSON.stringify([
+            ...this.passSnapshot().passes.filter((p) => (p.owner ?? "legacy") !== owner),
+            ...message.live_passes.map((p) => ({ ...p, owner })),
+          ]),
           new Date().toISOString(),
         );
         return;
@@ -549,16 +558,24 @@ export class Relay extends DurableObject<RelayEnv> {
     return jsonResponse(202, accepted);
   }
 
-  private async getLivePasses(request: Request): Promise<Response> {
-    await this.authenticatePhone(request, "paired");
+  private passSnapshot() {
     const row = this.ctx.storage.sql
       .exec<{ live_passes_json: string; updated_at: string }>(
         "SELECT live_passes_json, updated_at FROM live_passes",
       )
       .toArray()[0];
-    const body: LivePassesResponse = row
-      ? { live_passes: JSON.parse(row.live_passes_json), updated_at: row.updated_at }
-      : { live_passes: [], updated_at: null };
+    type StoredPass = LivePassesResponse["live_passes"][number] & { owner?: string };
+    const passes: StoredPass[] = row ? JSON.parse(row.live_passes_json) : [];
+    const now = Date.now();
+    return { passes: passes.filter((p) => Date.parse(p.expires_at) > now), updated_at: row?.updated_at ?? null };
+  }
+
+  private async getLivePasses(request: Request): Promise<Response> {
+    await this.authenticatePhone(request, "paired");
+    const { passes, updated_at } = this.passSnapshot();
+    const body: LivePassesResponse = {
+      live_passes: passes.map(({ owner: _owner, ...pass }) => pass), updated_at,
+    };
     return jsonResponse(200, body);
   }
 
