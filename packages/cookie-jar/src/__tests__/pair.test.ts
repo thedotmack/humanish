@@ -45,6 +45,7 @@ function startPairing(confirmMatchCode: (matchCode: string) => Promise<boolean>)
   return pairPhone({
     relayUrl: fakeRelay.url,
     configFile,
+    readRelayDeviceSecret: async () => "previous-device",
     storeRelayDeviceSecret: async (secret) => {
       storedDeviceSecrets.push(secret);
     },
@@ -123,6 +124,14 @@ describe("pairPhone", () => {
       rpID: config!.rp_id,
     });
     expect(await verifier.checkSignedTerms(terms, assertion)).toEqual({ accepted: true });
+  });
+
+  it("restores the working device if the new config cannot be committed", async () => {
+    await fs.mkdir(configFile);
+    const pairing = startPairing(async () => true);
+    await answerPairingAsPhone(new SoftwareAuthenticator());
+    await expect(pairing).rejects.toThrow();
+    expect(storedDeviceSecrets).toEqual([MAC_DEVICE_SECRET, "previous-device"]);
   });
 
   it("saves nothing and tells the relay to discard the phone when the person says the codes differ", async () => {

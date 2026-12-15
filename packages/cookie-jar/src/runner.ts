@@ -8,7 +8,7 @@
 //   - site lock: top-level navigations (incl. form posts) only to the site,
 //     its subdomains and the recipe's extra hosts
 //   - read access: no POST/PUT/PATCH/DELETE to the site, except GraphQL
-//     bodies without a mutation
+//     queries posted to the site’s /graphql endpoint
 //   - always-blocked pages (recipe paths + generic words) are never opened
 //   - typing into a password field is refused
 //   - network results carry method, URL without query and status only
@@ -25,6 +25,7 @@
 // Playwright drives Chrome over a pipe by default (no TCP debugging port);
 // this file never passes --remote-debugging-* or --user-data-dir.
 
+import { Kind, parse } from "graphql";
 import { chromium, type Browser, type BrowserContext, type Page, type Request, type Route } from "playwright";
 import { isLoginPageUrl, type SiteRecipe } from "./recipes.js";
 import type { SiteSessionRecord, StoredCookie } from "./site-sessions.js";
@@ -114,26 +115,23 @@ export function isAlwaysBlockedUrl(url: URL, site: string, recipe: SiteRecipe | 
   return NORMALIZED_GENERIC_ALWAYS_BLOCKED_WORDS.some((word) => normalizedPath.includes(word));
 }
 
-/** True only for a JSON GraphQL body (one operation or a batch) where every
- * operation has a `query` string that contains no `mutation`. Anything else,
- * including persisted queries without a `query` string, counts as a write. */
+/** Only explicit, query-only GraphQL documents on the site's GraphQL endpoint. */
 export function isGraphqlReadOnlyBody(postData: string | null): boolean {
-  if (postData === null) return false;
-  let parsedBody: unknown;
+  if (!postData || postData.length > 1_000_000) return false;
   try {
-    parsedBody = JSON.parse(postData);
-  } catch {
-    return false; // Not JSON, so not a GraphQL body: treated as a write.
-  }
-  const operations = Array.isArray(parsedBody) ? parsedBody : [parsedBody];
-  return (
-    operations.length > 0 &&
-    operations.every((operation) => {
+    const parsed: unknown = JSON.parse(postData);
+    const operations = Array.isArray(parsed) ? parsed : [parsed];
+    return operations.length > 0 && operations.every((operation) => {
       const query = (operation as { query?: unknown } | null)?.query;
-      return typeof query === "string" && /^\s*(?:query\b[^{]*)?\{\s*[_A-Za-z]/.test(query) &&
-        !/\b(?:mutation|subscription)\b/i.test(query);
-    })
-  );
+      if (typeof query !== "string") return false;
+      const { definitions } = parse(query, { noLocation: true, maxTokens: 20000 });
+      return definitions.some((d) => d.kind === Kind.OPERATION_DEFINITION) &&
+        definitions.every((d) => d.kind === Kind.FRAGMENT_DEFINITION ||
+          (d.kind === Kind.OPERATION_DEFINITION && d.operation === "query"));
+    });
+  } catch {
+    return false;
+  }
 }
 
 export interface RequestFacts {

@@ -13,7 +13,7 @@ import { parseArgs } from "node:util";
 import { addSiteFromChrome } from "./add-site.js";
 import { listChromeProfiles } from "./chrome-import.js";
 import { cookieJarPaths } from "./jar-config.js";
-import { getOrCreateJarKey, RELAY_DEVICE_SECRET_KEYCHAIN_LOCATION, writeKeychainSecret } from "./keychain.js";
+import { getOrCreateJarKey, readKeychainSecret, RELAY_DEVICE_SECRET_KEYCHAIN_LOCATION, writeKeychainSecret } from "./keychain.js";
 import { pairPhone } from "./pair.js";
 import { DEFAULT_SESSIONS_DIRECTORY } from "./session-store.js";
 import { listSiteSessions } from "./site-sessions.js";
@@ -113,6 +113,7 @@ async function runPairCommand(relayUrl: string | undefined): Promise<number> {
   const config = await pairPhone({
     relayUrl,
     configFile: cookieJarPaths().configFile,
+    readRelayDeviceSecret: () => readKeychainSecret(RELAY_DEVICE_SECRET_KEYCHAIN_LOCATION),
     storeRelayDeviceSecret: (secret) => writeKeychainSecret(RELAY_DEVICE_SECRET_KEYCHAIN_LOCATION, secret),
     confirmMatchCode: async (matchCode) => {
       const prompt = readline.createInterface({ input: process.stdin, output: process.stdout });

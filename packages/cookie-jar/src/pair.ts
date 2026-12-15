@@ -38,6 +38,7 @@ const PAIRING_CODE_BYTES = 32;
 export interface PairPhoneOptions {
   relayUrl: string;
   configFile: string;
+  readRelayDeviceSecret: () => Promise<string | null>;
   storeRelayDeviceSecret: (secret: string) => Promise<void>;
   /** Show the code; resolve true only when the person says the phone shows the same one. */
   confirmMatchCode: (matchCode: string) => Promise<boolean>;
@@ -147,8 +148,14 @@ export async function pairPhone(options: PairPhoneOptions): Promise<JarConfig | 
       paired_at: new Date().toISOString(),
     };
     // Never replace a working pairing on timeout, denial or failed verification.
-    await options.storeRelayDeviceSecret(created.mac_device_secret);
-    await writeJarConfig(options.configFile, config);
+    const previous = await options.readRelayDeviceSecret();
+    try {
+      await options.storeRelayDeviceSecret(created.mac_device_secret);
+      await writeJarConfig(options.configFile, config);
+    } catch (error) {
+      if (previous !== null) await options.storeRelayDeviceSecret(previous);
+      throw error;
+    }
     options.print("Paired. Approvals from this phone's passkey are the only ones the jar accepts.");
     return config;
   } finally {
