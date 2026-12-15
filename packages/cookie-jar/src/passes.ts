@@ -970,14 +970,24 @@ export class PassManager {
     }
   }
 
-  private requireOpenedPass(passId: string): { pass: LivePass; opened: OpenedPassBrowser; page: Page } {
+  private requireAgentPass(passId: string): LivePass {
     const pass = this.requireLivePass(passId);
-    if (pass.opened === null) throw new JarToolError("out_of_scope", "Call open_site_with_pass first.");
+    for (const decision of this.decisions.values()) {
+      if (decision.kind === "hold" && decision.relatedPassId === passId && decision.outcome === null) {
+        throw new JarToolError("held", "Wait for the pending action before using this pass.", { decision_id: decision.decisionId });
+      }
+    }
     if (pass.humanControlDecisionId !== null) {
       throw new JarToolError("human_has_control", "The person is using this pass's session in the Cookie Jar window. Call wait_for_human_decision with the hand-off decision_id.", {
         decision_id: pass.humanControlDecisionId,
       });
     }
+    return pass;
+  }
+
+  private requireOpenedPass(passId: string): { pass: LivePass; opened: OpenedPassBrowser; page: Page } {
+    const pass = this.requireAgentPass(passId);
+    if (pass.opened === null) throw new JarToolError("out_of_scope", "Call open_site_with_pass first.");
     const page = pass.opened.pages[pass.opened.currentPageIndex];
     if (page === undefined) throw new JarToolError("out_of_scope", "This pass has no open tab. Use browser_tabs with action new.");
     return { pass, opened: pass.opened, page };
@@ -1098,7 +1108,7 @@ export class PassManager {
   }
 
   async openSiteWithPass(passId: string, url: string | undefined): Promise<{ tab_id: number; url: string; snapshot: string }> {
-    const pass = this.requireLivePass(passId);
+    const pass = this.requireAgentPass(passId);
     if (pass.opened === null) {
       const session = await loadSiteSession(this.options.sessionStore, pass.site);
       const recipe = await this.options.loadRecipe(pass.site);
@@ -1111,20 +1121,39 @@ export class PassManager {
           await removeForkWorkFolder(forkFolder);
           throw new JarToolError("runner_offline", `The jar browser could not start: ${error instanceof Error ? error.message : String(error)}`);
         }
+        try {
+          this.requireAgentPass(passId);
+          if (pass.opened !== null) throw new JarToolError("out_of_scope", "This pass was already opened.");
+        } catch (error) {
+          try { await siteBrowser.closeAndCollectSiteCookies(); } finally { await removeForkWorkFolder(forkFolder); }
+          throw error;
+        }
         pass.opened = { siteBrowser, session, recipe, pages: [], currentPageIndex: 0, siteSignedOut: false, forkFolder };
       } else {
         const runner = await this.getRunner();
         const siteBrowser = await runner.openSiteSession({ session, recipe, access: pass.access });
+        try {
+          this.requireAgentPass(passId);
+          if (pass.opened !== null) throw new JarToolError("out_of_scope", "This pass was already opened.");
+        } catch (error) {
+          await siteBrowser.closeAndCollectSiteCookies();
+          throw error;
+        }
         pass.opened = { siteBrowser, session, recipe, pages: [], currentPageIndex: 0, siteSignedOut: false, forkFolder: null };
       }
     }
     const opened = pass.opened;
     const page = await opened.siteBrowser.newPage();
+    try { this.requireAgentPass(passId); }
+    catch (error) { await page.close().catch(() => undefined); throw error; }
     opened.pages.push(page);
     opened.currentPageIndex = opened.pages.length - 1;
     await this.withGuardRefusals(pass, () => opened.siteBrowser.navigate(page, url ?? `https://${pass.site}/`));
     await this.afterPageChange(pass, opened, page);
-    return { tab_id: opened.currentPageIndex, url: urlWithoutQuery(page.url()), snapshot: await opened.siteBrowser.snapshot(page) };
+    this.requireAgentPass(passId);
+    const snapshot = await opened.siteBrowser.snapshot(page);
+    this.requireAgentPass(passId);
+    return { tab_id: opened.currentPageIndex, url: urlWithoutQuery(page.url()), snapshot };
   }
 
   async navigate(passId: string, url: string): Promise<{ url: string; snapshot: string }> {

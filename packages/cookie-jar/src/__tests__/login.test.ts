@@ -368,6 +368,7 @@ describe("hand_browser_to_human", () => {
       const handed = await callTool("hand_browser_to_human", { pass_id: passId, reason: "solve the captcha" });
       expect(handed).toMatchObject({ status: "human_has_control", person_told_by_elicitation: true });
       expect(await callTool("browser_snapshot", { pass_id: passId })).toMatchObject({ error: "human_has_control", decision_id: handed.decision_id });
+      expect(await callTool("open_site_with_pass", { pass_id: passId })).toMatchObject({ error: "human_has_control", decision_id: handed.decision_id });
 
       // The person's window has the pass's session and page; they do the step and close it.
       const personPage = jar.personWindows[0]!.context.pages()[0]!;
