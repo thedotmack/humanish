@@ -285,6 +285,9 @@ export class Relay extends DurableObject<RelayEnv> {
     );
   }
 
+  // Only pending phones have listeners. Persisted status covers a reconnect.
+  private readonly pairingListeners = new Map<string, Set<(paired: boolean) => void>>();
+
   private finishPairing(message: Extract<MacToRelayMessage, { type: "pairing_finish" }>): void {
     if (!isUrlSafeId(message.pairing_code) || typeof message.confirmed !== "boolean") {
       throw new RejectedMacMessage("pairing_finish needs a pairing_code and a boolean confirmed");
@@ -316,6 +319,12 @@ export class Relay extends DurableObject<RelayEnv> {
       }
       this.ctx.storage.sql.exec("DELETE FROM pairings WHERE pairing_code = ?", message.pairing_code);
     });
+    for (const [owner, listeners] of this.pairingListeners) {
+      const match = owner === phone.phone_secret_sha256_hex;
+      if (match || message.confirmed) {
+        for (const finish of listeners) finish(match && message.confirmed);
+      }
+    }
   }
 
   private async createDecision(decision: DecisionRequest | undefined): Promise<void> {
@@ -456,6 +465,43 @@ export class Relay extends DurableObject<RelayEnv> {
 
   private async getPhoneStatus(request: Request): Promise<Response> {
     const phone = await this.authenticatePhone(request, "pending_or_paired");
+    if (new URL(request.url).searchParams.get("watch") === "1" && phone.paired_at_ms === null) {
+      const key = phone.phone_secret_sha256_hex;
+      // Recheck synchronously before registering, covering a decision during authentication.
+      const current = this.ctx.storage.sql.exec<PhoneRow>(
+        "SELECT * FROM phones WHERE phone_secret_sha256_hex = ?", key,
+      ).toArray()[0];
+      if (!current) throw new HttpError(401, "unknown phone secret");
+      if (current.paired_at_ms !== null) return jsonResponse(200, { paired: true });
+      const remaining = current.pairing_expires_at_ms - Date.now();
+      if (remaining <= 0) throw new HttpError(401, "expired pairing");
+      const listeners = this.pairingListeners.get(key) ?? new Set<(paired: boolean) => void>();
+      if (listeners.size >= 4) throw new HttpError(429, "too many pairing screens");
+      const encode = new TextEncoder();
+      let cleanup = () => {};
+      const stream = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          // Send headers now. The only JSON value arrives on the decision.
+          controller.enqueue(encode.encode(" "));
+          const finish = (paired: boolean) => {
+            if (!listeners.has(finish)) return;
+            cleanup();
+            controller.enqueue(encode.encode(JSON.stringify({ paired })));
+            controller.close();
+          };
+          const expiry = setTimeout(() => finish(false), remaining);
+          cleanup = () => {
+            clearTimeout(expiry);
+            listeners.delete(finish);
+            if (!listeners.size) this.pairingListeners.delete(key);
+          };
+          listeners.add(finish);
+          this.pairingListeners.set(key, listeners);
+        },
+        cancel: () => cleanup(),
+      });
+      return new Response(stream, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+    }
     const body: PhoneStatusResponse = { paired: phone.paired_at_ms !== null };
     return jsonResponse(200, body);
   }

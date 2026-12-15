@@ -1,6 +1,8 @@
 # Cookie Jar
 
-Cookie Jar lets your AI agent use a website you are logged in to. The agent never gets your cookie.
+> **Developer preview.** Use a test account. The Mac Keychain, iPhone push and Face ID round trip still need verification on physical devices. The relay requires separate configuration and deployment. Keep the originating MCP process running. Pending approvals expire after ten minutes.
+
+Cookie Jar lets your AI agent use a website you are logged in to. The browser keeps the session cookie separate from the agent tools.
 
 The agent asks for a pass. Your phone buzzes. You approve with Face ID. The agent then works in a browser the jar controls, for one site, for a set time. Risky clicks wait for another Face ID. You can end the pass from your phone at any time.
 

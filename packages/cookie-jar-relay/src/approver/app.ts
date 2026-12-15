@@ -51,10 +51,6 @@ import {
 const appRoot = document.getElementById("app")!;
 const LAST_PAIRED_JAR_STORAGE_KEY = "cookie-jar:last-paired-jar-id";
 const phoneSecretStorageKey = (jarId: string) => `cookie-jar:phone-secret:${jarId}`;
-// Pairing-status poll while Alex compares the two codes: one small request
-// every 2 s for the minute or so pairing takes is negligible Worker usage,
-// and a faster poll would not be noticeable to someone reading a code.
-const PAIRING_STATUS_POLL_INTERVAL_MS = 2_000;
 // A phone-signed revoke is valid for 5 minutes: enough for Face ID plus a
 // brief Mac reconnect, short enough that a captured request is soon useless
 // (the Mac also rejects a reused nonce).
@@ -221,23 +217,22 @@ async function showWaitingForMacScreen(jarId: string, matchCode: string | null):
     notificationsStatus,
   );
 
-  for (;;) {
-    await new Promise((resolve) => setTimeout(resolve, PAIRING_STATUS_POLL_INTERVAL_MS));
-    try {
-      const status = await relayApi<PhoneStatusResponse>(relayPaths.phoneStatus(jarId), { phoneSecret });
-      if (status.paired) return showHomeScreen(jarId);
-    } catch (error) {
-      if (error instanceof RelayApiError && error.status === 401) {
-        localStorage.removeItem(phoneSecretStorageKey(jarId));
-        show(
-          element("h1", null, "Pairing ended"),
-          element("p", null, "The Mac rejected this phone or the pairing link expired. Run the pairing again on your Mac."),
-        );
-        return;
-      }
-      throw error;
+  try {
+    const status = await relayApi<PhoneStatusResponse>(relayPaths.phoneStatus(jarId) + "?watch=1", { phoneSecret });
+    if (status.paired) return showHomeScreen(jarId);
+  } catch (error) {
+    if (!(error instanceof RelayApiError && error.status === 401)) {
+      notificationsStatus.replaceChildren(
+        button("Reconnect to your Mac", () => showWaitingForMacScreen(jarId, matchCode)),
+      );
+      return;
     }
   }
+  localStorage.removeItem(phoneSecretStorageKey(jarId));
+  show(
+    element("h1", null, "Pairing ended"),
+    element("p", null, "The Mac rejected this phone or the pairing link expired. Start pairing again on your Mac."),
+  );
 }
 
 // ---- decisions -------------------------------------------------------------------

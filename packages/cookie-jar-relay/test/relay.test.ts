@@ -290,7 +290,12 @@ describe("pairing", () => {
     const statusBefore = await relayFetch(relayPaths.phoneStatus(jar.jar_id), {}, phoneSecret);
     expect((await statusBefore.json()) as PhoneStatusResponse).toEqual({ paired: false });
 
+    const watch = await relayFetch(relayPaths.phoneStatus(jar.jar_id) + "?watch=1", {}, phoneSecret);
+    expect(watch.status).toBe(200);
     mac.send({ type: "pairing_finish", pairing_code: pairingCode, confirmed: true });
+    expect(await watch.json()).toEqual({ paired: true });
+    const caughtUp = await relayFetch(relayPaths.phoneStatus(jar.jar_id) + "?watch=1", {}, phoneSecret);
+    expect(await caughtUp.json()).toEqual({ paired: true });
     await mac.waitUntilRelayProcessedEarlierMessages();
     const statusAfter = await relayFetch(relayPaths.phoneStatus(jar.jar_id), {}, phoneSecret);
     expect((await statusAfter.json()) as PhoneStatusResponse).toEqual({ paired: true });
@@ -310,7 +315,10 @@ describe("pairing", () => {
     const { phone_secret: phoneSecret } = (await submitted.json()) as PairingSubmitResponse;
     await mac.nextMessage();
 
+    const watch = await relayFetch(relayPaths.phoneStatus(jar.jar_id) + "?watch=1", {}, phoneSecret);
+    expect(watch.status).toBe(200);
     mac.send({ type: "pairing_finish", pairing_code: pairingCode, confirmed: false });
+    expect(await watch.json()).toEqual({ paired: false });
     await mac.waitUntilRelayProcessedEarlierMessages();
     const status = await relayFetch(relayPaths.phoneStatus(jar.jar_id), {}, phoneSecret);
     expect(status.status).toBe(401);
