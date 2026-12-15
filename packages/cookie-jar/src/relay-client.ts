@@ -55,6 +55,7 @@ export function relayWebSocketUrl(relayUrl: string, jarId: string): string {
 }
 
 export class RelayConnection {
+  private readonly connectionId = globalThis.crypto.randomUUID();
   private socket: WebSocket | null = null;
   private nextReconnectDelayMs = FIRST_RECONNECT_DELAY_MS;
   private reconnectTimer: NodeJS.Timeout | null = null;
@@ -75,7 +76,7 @@ export class RelayConnection {
 
   private connect(): void {
     const socket = new WebSocket(relayWebSocketUrl(this.options.relayUrl, this.options.jarId), {
-      headers: { Authorization: `Bearer ${this.options.macDeviceSecret}` },
+      headers: { Authorization: `Bearer ${this.options.macDeviceSecret}`, "X-Jar-Connection": this.connectionId },
     });
     this.socket = socket;
     let pongReceivedSinceLastPing = true;

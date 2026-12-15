@@ -124,7 +124,7 @@ export async function sealForkProfile(
   const finalPath = profileArchivePath(location.sessionsDirectory, session.id);
   await fs.mkdir(location.sessionsDirectory, { recursive: true, mode: 0o700 });
   await fs.chmod(location.sessionsDirectory, 0o700);
-  const tmpPath = `${finalPath}.tmp`;
+  const tmpPath = `${finalPath}.${globalThis.crypto.randomUUID()}.tmp`;
   await fs.writeFile(tmpPath, ciphertext, { mode: 0o600 });
   await fs.rename(tmpPath, finalPath);
   return { bytes: ciphertext.length };

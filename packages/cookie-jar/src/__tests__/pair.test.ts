@@ -130,6 +130,7 @@ describe("pairPhone", () => {
     const { pairingStart } = await answerPairingAsPhone(new SoftwareAuthenticator());
 
     expect(await pairing).toBeNull();
+    expect(storedDeviceSecrets).toEqual([]);
     await expect(fs.access(configFile)).rejects.toMatchObject({ code: "ENOENT" });
     const finish = await fakeRelay.waitForMacMessage<PairingFinish>((message) => message.type === "pairing_finish");
     expect(finish).toEqual({ type: "pairing_finish", pairing_code: pairingStart.pairing_code, confirmed: false });
@@ -145,6 +146,7 @@ describe("pairPhone", () => {
 
     expect(await pairing).toBeNull();
     expect(askedPerson).toBe(false);
+    expect(storedDeviceSecrets).toEqual([]);
     await expect(fs.access(configFile)).rejects.toMatchObject({ code: "ENOENT" });
     const finish = await fakeRelay.waitForMacMessage<PairingFinish>((message) => message.type === "pairing_finish");
     expect(finish.confirmed).toBe(false);

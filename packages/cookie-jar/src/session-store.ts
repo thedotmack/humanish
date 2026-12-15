@@ -1,7 +1,7 @@
 // Encrypted session files on disk.
 //
 //   <sessionsDirectory>/<sessionId>.bin      AES-GCM blob (see session-crypto.ts)
-//   <sessionsDirectory>/<sessionId>.bin.tmp  only present during an atomic write
+//   <sessionsDirectory>/<sessionId>.bin.<uuid>.tmp  only present during an atomic write
 //
 // Plaintext is never written to disk. The atomic write is copied from
 // packages/box/action-runner/src/profile-store.ts (that module is not
@@ -51,7 +51,7 @@ export interface SessionFileOptions {
 
 /**
  * Encrypt and write a session atomically:
- *   1. write <id>.bin.tmp (mode 0600)
+ *   1. write <id>.bin.<uuid>.tmp (mode 0600)
  *   2. rename to <id>.bin (atomic on the same filesystem)
  * The sessions directory is created with mode 0700.
  */
@@ -68,7 +68,7 @@ export async function writeSessionAtomic(
   await fs.mkdir(options.sessionsDirectory, { recursive: true, mode: 0o700 });
   // mkdir's mode does not apply to a directory that already exists.
   await fs.chmod(options.sessionsDirectory, 0o700);
-  const tmpPath = `${finalPath}.tmp`;
+  const tmpPath = `${finalPath}.${globalThis.crypto.randomUUID()}.tmp`;
   await fs.writeFile(tmpPath, ciphertext, { mode: 0o600 });
   await fs.rename(tmpPath, finalPath);
   return { bytes: ciphertext.length };

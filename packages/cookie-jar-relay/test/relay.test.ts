@@ -84,9 +84,9 @@ class MacConnection {
   }
 }
 
-async function connectMac(jarId: string, macDeviceSecret: string): Promise<MacConnection> {
+async function connectMac(jarId: string, macDeviceSecret: string, owner?: string): Promise<MacConnection> {
   const response = await relayFetch(relayPaths.macWebSocket(jarId), {
-    headers: { Upgrade: "websocket", Authorization: `Bearer ${macDeviceSecret}` },
+    headers: { Upgrade: "websocket", Authorization: `Bearer ${macDeviceSecret}`, ...(owner ? { "X-Jar-Connection": owner } : {}) },
   });
   expect(response.status).toBe(101);
   return new MacConnection(response.webSocket!);
@@ -498,6 +498,33 @@ describe("decisions", () => {
 });
 
 describe("revocations and live passes", () => {
+  it("keeps each process visible through other connects, replacements and empty updates", async () => {
+    const jar = await createJar();
+    const connect = (name: string) => connectMac(jar.jar_id, jar.mac_device_secret, name);
+    const first = await connect("first");
+    const phone = await pairPhone(first, jar.jar_id);
+    const pass = { pass_id: "one", site: "example.test", access: "read" as const, purpose: "review",
+      requested_by: { client_name: "client", command: "test", working_directory: "/test" }, expires_at: futureIso(60000) };
+    const list = async () => (await relayFetch(relayPaths.livePasses(jar.jar_id), {}, phone)).json();
+    first.send({ type: "live_passes_update", live_passes: [pass] });
+    await first.waitUntilRelayProcessedEarlierMessages();
+    const second = await connect("second");
+    expect(await second.nextMessage()).toMatchObject({ type: "pairing_response" });
+    second.send({ type: "live_passes_update", live_passes: [] });
+    await second.waitUntilRelayProcessedEarlierMessages();
+    expect(await list()).toMatchObject({ live_passes: [pass] });
+    const other = { ...pass, pass_id: "two" };
+    second.send({ type: "live_passes_update", live_passes: [other] });
+    await second.waitUntilRelayProcessedEarlierMessages();
+    expect(await list()).toMatchObject({ live_passes: [pass, other] });
+    const again = await connect("first");
+    expect(await again.nextMessage()).toMatchObject({ type: "pairing_response" });
+    again.send({ type: "live_passes_update", live_passes: [] });
+    await again.waitUntilRelayProcessedEarlierMessages();
+    expect(await list()).toMatchObject({ live_passes: [other] });
+    second.socket.close(1000, "done");
+    again.socket.close(1000, "done");
+  });
   it("forwards a phone-signed revoke request and serves the Mac's live-pass list", async () => {
     const jar = await createJar();
     const mac = await connectMac(jar.jar_id, jar.mac_device_secret);
