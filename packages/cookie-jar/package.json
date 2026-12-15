@@ -19,6 +19,7 @@
     "@simplewebauthn/server": "14.1.0",
     "@steipete/sweet-cookie": "0.4.5",
     "cookie-jar-relay": "workspace:^",
+    "graphql": "16.15.0",
     "playwright": "1.65.1",
     "ws": "8.23.0",
     "zod": "4.6.7"
