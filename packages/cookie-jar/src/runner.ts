@@ -68,7 +68,7 @@ const GENERIC_ALWAYS_BLOCKED_WORDS = [
   "export",
 ];
 
-const STATE_CHANGING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 // Spec §7.3: never shown to the agent.
 const HEADERS_NEVER_RETURNED = new Set(["cookie", "set-cookie", "authorization"]);
@@ -130,7 +130,8 @@ export function isGraphqlReadOnlyBody(postData: string | null): boolean {
     operations.length > 0 &&
     operations.every((operation) => {
       const query = (operation as { query?: unknown } | null)?.query;
-      return typeof query === "string" && !/\bmutation\b/.test(query);
+      return typeof query === "string" && /^\s*(?:query\b[^{]*)?\{\s*[_A-Za-z]/.test(query) &&
+        !/\b(?:mutation|subscription)\b/i.test(query);
     })
   );
 }
@@ -162,8 +163,9 @@ export function decideRequest(request: RequestFacts, rules: SiteRules): RefusalC
   if (
     rules.access === "read" &&
     hostIsAllowed &&
-    STATE_CHANGING_METHODS.has(request.method) &&
-    !isGraphqlReadOnlyBody(request.postData)
+    !READ_METHODS.has(request.method.toUpperCase()) &&
+    !(request.method === "POST" && parsedUrl.hostname === rules.site &&
+      parsedUrl.pathname === "/graphql" && !parsedUrl.search && isGraphqlReadOnlyBody(request.postData))
   ) {
     return "out_of_scope";
   }

@@ -455,6 +455,11 @@ describe("cookie-jar MCP server over stdio", () => {
       const holdDecision = await waitForDecisionAtRelay(server, held.decision_id as string);
       expect(holdDecision.terms_variants[0]!.terms).toMatchObject({ kind: "hold", pass_id: passId, action_label: "Delete this gist", action_role: "button", page_url: siteUrl("/") });
       expect(holdDecision.hold_screenshot_png_base64).toEqual(expect.any(String));
+      for (const tool of ["open_site_with_pass", "browser_snapshot"]) {
+        expect(errorOf(await callTool(server, tool, { pass_id: passId }))).toMatchObject({
+          error: "held", decision_id: held.decision_id,
+        });
+      }
       await denyAsPhone(server, held.decision_id as string);
       expect(errorOf(await callTool(server, "wait_for_human_decision", { decision_id: held.decision_id, wait_seconds: 10 }))).toMatchObject({
         error: "held_denied",

@@ -16,6 +16,7 @@
 //     secret) is separate from Safari's. The manifest has no start_url, so the
 //     home-screen icon opens the page it was added from (/pair/<jar>/<code>).
 
+import { choicesMatch } from "../choices";
 import {
   startAuthentication,
   startRegistration,
@@ -308,7 +309,13 @@ async function showDecisionScreen(jarId: string, decisionId: string): Promise<vo
       return;
     }
   }
-  const firstVariant = decision.terms_variants[0]!;
+  const firstVariant = decision.terms_variants[0];
+  if (!firstVariant || !choicesMatch(decision.terms_variants, decisionId, decision.expires_at) ||
+      (firstVariant.terms.kind === "hold" && firstVariant.terms.screenshot_sha256_hex !== null &&
+       decision.hold_screenshot_png_base64 === null)) {
+    show(element("h1", null, "Not signing this"), element("p", "error", "The approval choices do not match."));
+    return;
+  }
   let screenshot: HTMLElement | null = null;
   if (decision.hold_screenshot_png_base64 !== null) {
     const expectedHash = firstVariant.terms.kind === "hold" ? firstVariant.terms.screenshot_sha256_hex : null;
@@ -336,7 +343,7 @@ async function showDecisionScreen(jarId: string, decisionId: string): Promise<vo
     screenshot,
     element("p", "muted", `Answer before ${new Date(decision.expires_at).toLocaleTimeString()}`),
     ...decision.terms_variants.map((variant) =>
-      button(variant.label, async () => {
+      button(variant.terms.kind === "site_pass" ? "Approve " + DURATION_LABELS[variant.terms.duration] : "Approve this action", async () => {
         const authenticationResponse = await startAuthentication({
           optionsJSON: variant.authentication_options as PublicKeyCredentialRequestOptionsJSON,
         });
