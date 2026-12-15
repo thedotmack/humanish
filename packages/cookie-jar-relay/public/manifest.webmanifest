@@ -1,0 +1,9 @@
+{
+  "name": "Cookie Jar",
+  "short_name": "Cookie Jar",
+  "description": "Approve your agents' website passes with Face ID.",
+  "display": "standalone",
+  "scope": "/",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff"
+}

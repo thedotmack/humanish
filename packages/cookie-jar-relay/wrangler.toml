@@ -1,0 +1,29 @@
+name = "cookie-jar-relay"
+main = "src/worker.ts"
+compatibility_date = "2026-04-01"
+
+# Bundles src/approver/app.ts (+ @simplewebauthn/browser + canonical-terms.ts)
+# into public/build/approver.js. Wrangler runs this before `dev` and `deploy`
+# (including `deploy --dry-run`), so the page script is never stale.
+[build]
+command = "node scripts/build-approver.mjs"
+
+# The approver web app. Unknown page paths (/pair/<jar>/<code>, /a/<jar>/<id>)
+# get index.html; the app routes on location.pathname.
+# Docs: https://developers.cloudflare.com/workers/static-assets/
+[assets]
+directory = "./public"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/ws/*"]
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "Relay"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Relay"]
+
+# Secrets (never in this file): VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT.
+# `pnpm generate-vapid-keys` prints the values and the `wrangler secret put` commands.
